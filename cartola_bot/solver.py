@@ -257,6 +257,44 @@ class TeamOptimizer:
 
         return best_formation, best_df, best_score, all_results
 
+    @staticmethod
+    def compute_luxury_gain(
+        pos: str,
+        res_xp: float,
+        res_upside: float,
+        sg_prob_pct: float | None = None,
+        worst_target_xp: float = 0.0,
+        n_non_cap_starters: int = 1,
+    ) -> float:
+        """
+        Estima o ganho estratégico do Reserva de Luxo ponderando:
+        - Ausência de risco binário de SG (Atacante/Meia > Lateral/Zagueiro);
+        - Exclusão de Goleiro (vaga única, alta penalidade por gol sofrido/perda de SG);
+        - Quantidade de titulares elegíveis na linha (mais titulares = maior chance de troca útil).
+        """
+        if pos == "Goleiro" or n_non_cap_starters <= 0:
+            return 0.0
+
+        raw_gain = max(0.0, (float(res_upside) - float(worst_target_xp)) * 0.35 + max(0.0, float(res_xp) - float(worst_target_xp)) * 0.25)
+
+        if n_non_cap_starters >= 3:
+            n_factor = 1.20
+        elif n_non_cap_starters == 2:
+            n_factor = 1.00
+        else:
+            n_factor = 0.65
+
+        sg_factor = max(0.35, float(sg_prob_pct if sg_prob_pct is not None else 30.0) / 55.0)
+        pos_weights = {
+            "Atacante": 1.00,
+            "Meia": 0.95,
+            "Lateral": 0.45 * sg_factor,
+            "Zagueiro": 0.25 * sg_factor,
+        }
+        pos_weight = pos_weights.get(pos, 0.50)
+
+        return round(raw_gain * n_factor * pos_weight, 2)
+
     def get_reservas(self, df, selected_df, captain_id=None):
         """
         Retorna os reservas elegíveis por posição (exceto Técnico) calculando o ganho
@@ -276,6 +314,7 @@ class TeamOptimizer:
 
             cheapest_starter_price = float(titulares["Preco"].min())
             non_cap_titulares = titulares[titulares["ID"] != cap_id] if cap_id is not None else titulares
+            n_non_cap = len(non_cap_titulares)
             if not non_cap_titulares.empty:
                 worst_target_xp = float(non_cap_titulares["Media_Ajustada"].min())
             else:
@@ -302,10 +341,15 @@ class TeamOptimizer:
                 best_res = candidates.iloc[0].to_dict()
                 res_xp = float(best_res.get("Media_Ajustada", 0.0) or 0.0)
                 res_upside = float(best_res.get("Upside", res_xp) or res_xp)
+                sg_prob_pct = best_res.get("SG_Prob")
 
-                luxury_gain = round(
-                    max(0.0, (res_upside - worst_target_xp) * 0.35 + max(0.0, res_xp - worst_target_xp) * 0.25),
-                    2,
+                luxury_gain = self.compute_luxury_gain(
+                    pos=pos,
+                    res_xp=res_xp,
+                    res_upside=res_upside,
+                    sg_prob_pct=sg_prob_pct,
+                    worst_target_xp=worst_target_xp,
+                    n_non_cap_starters=n_non_cap,
                 )
                 best_res["Expected_Gain"] = luxury_gain
                 best_res["Luxury_Gain"] = luxury_gain
@@ -316,7 +360,7 @@ class TeamOptimizer:
         return reservas
 
     def select_best_super_sub(self, reservas: dict, selected_df: pd.DataFrame | None = None, captain_id=None) -> str | None:
-        """Seleciona matematicamente a posição de Reserva de Luxo com maior ganho esperado."""
+        """Seleciona matematicamente a posição de Reserva de Luxo evitando Goleiro e priorizando posições ofensivas."""
         if not reservas:
             return None
 
@@ -324,27 +368,40 @@ class TeamOptimizer:
         if cap_id is None and selected_df is not None and "Is_Capitao" in selected_df.columns and selected_df["Is_Capitao"].any():
             cap_id = selected_df[selected_df["Is_Capitao"]].iloc[0]["ID"]
 
+        # Nunca escolher Goleiro automaticamente se houver qualquer jogador de linha no banco
+        outfield_keys = [p for p in reservas.keys() if p != "Goleiro"]
+        candidate_positions = outfield_keys if outfield_keys else list(reservas.keys())
+        pos_priority = {"Atacante": 5, "Meia": 4, "Lateral": 3, "Zagueiro": 2, "Goleiro": 1}
+
         best_pos = None
-        best_tuple = (-1.0, -1.0, -1.0)
-        for pos, r in reservas.items():
+        best_tuple = (-1.0, -1, -1.0, -1.0)
+        for pos in candidate_positions:
+            r = reservas[pos]
             if not hasattr(r, "get"):
                 continue
+
+            res_xp = float(r.get("Media_Ajustada", 0.0) or 0.0)
+            res_up = float(r.get("Upside", res_xp) or res_xp)
+            sg_prob_pct = r.get("SG_Prob")
             gain = float(r.get("Luxury_Gain", r.get("Expected_Gain", 0.0)) or 0.0)
+
             if selected_df is not None and not selected_df.empty:
                 tit = selected_df[selected_df["Posicao"] == pos]
                 non_cap = tit[tit["ID"] != cap_id] if cap_id is not None else tit
                 if not non_cap.empty:
                     worst_xp = float(non_cap["Media_Ajustada"].min())
-                    res_xp = float(r.get("Media_Ajustada", 0.0) or 0.0)
-                    res_up = float(r.get("Upside", res_xp) or res_xp)
-                    gain = round(max(0.0, (res_up - worst_xp) * 0.35 + max(0.0, res_xp - worst_xp) * 0.25), 2)
+                    gain = self.compute_luxury_gain(
+                        pos=pos,
+                        res_xp=res_xp,
+                        res_upside=res_up,
+                        sg_prob_pct=sg_prob_pct,
+                        worst_target_xp=worst_xp,
+                        n_non_cap_starters=len(non_cap),
+                    )
                 elif not tit.empty:
-                    # Único titular é capitão (1.5x): muito difícil compensar troca de luxo
                     gain = 0.0
 
-            upside = float(r.get("Upside", r.get("Media_Ajustada", 0.0)) or 0.0)
-            xp = float(r.get("Media_Ajustada", 0.0) or 0.0)
-            score_tuple = (gain, upside, xp)
+            score_tuple = (gain, pos_priority.get(pos, 0), res_up, res_xp)
             if score_tuple > best_tuple:
                 best_tuple = score_tuple
                 best_pos = pos

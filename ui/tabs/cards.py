@@ -1,6 +1,7 @@
 import streamlit as st
 
 from cartola_bot.lineup_service import order_defensive_line
+from cartola_bot.solver import TeamOptimizer
 from ui.components import render_player_card, render_tactical_pitch
 from ui.tabs.table import render_table_tab
 
@@ -149,9 +150,13 @@ def render_cards_tab(
                             cand_selected_row["Worst_Starter_XP"] = round(worst_starter_xp, 2)
                             r_xp = float(cand_selected_row.get("Media_Ajustada", 0.0) or 0.0)
                             r_up = float(cand_selected_row.get("Upside", r_xp) or r_xp)
-                            gain_val = round(
-                                max(0.0, (r_up - worst_starter_xp) * 0.35 + max(0.0, r_xp - worst_starter_xp) * 0.25),
-                                2,
+                            gain_val = TeamOptimizer.compute_luxury_gain(
+                                pos=pos,
+                                res_xp=r_xp,
+                                res_upside=r_up,
+                                sg_prob_pct=cand_selected_row.get("SG_Prob"),
+                                worst_target_xp=worst_starter_xp,
+                                n_non_cap_starters=len(non_cap_pos),
                             )
                             cand_selected_row["Expected_Gain"] = gain_val
                             cand_selected_row["Luxury_Gain"] = gain_val

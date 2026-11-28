@@ -320,8 +320,7 @@ class Scorer:
                     + (ds_pts * 0.8 + fin_pts * 0.4 + g_pts * 0.4 + a_pts * 0.4) * (1.2 if is_home else 1.0)
                 )
             elif posicao == "Goleiro":
-                sg_ceiling = 5.0 if sg_prob >= 0.40 else 2.5
-                upside_val = base_est + sg_ceiling + (de_pts * 1.4) * opp_concession["shots_rate"]
+                upside_val = xp + (5.0 * sg_prob) + (de_pts * 1.2) * opp_concession["shots_rate"]
             else:
                 upside_val = xp
             upside = round(max(xp, upside_val), 2)

@@ -175,3 +175,39 @@ def test_select_best_super_sub_picks_highest_luxury_gain():
     reservas["Meia"]["Media_Ajustada"] = 10.5
     chosen = optimizer.select_best_super_sub(reservas, selected_df, captain_id=cap_id)
     assert chosen == "Meia"
+
+
+def test_select_best_super_sub_avoids_goalkeeper_and_prefers_attack_midfield():
+    config = load_config("cartola_bot/config.yaml")
+    optimizer = TeamOptimizer(config)
+    df = _build_synthetic_pool()
+
+    selected_df = optimizer.optimize(df, budget=130.0, formation_name="4-3-3", max_players_per_club=5)
+    cap_id = int(selected_df[selected_df["Is_Capitao"]].iloc[0]["ID"])
+    reservas = optimizer.get_reservas(df, selected_df, captain_id=cap_id)
+
+    # Mesmo com Goleiro presente no banco e tendo teto inflado, jamais deve ser selecionado automaticamente
+    reservas["Goleiro"] = pd.Series(
+        {
+            "ID": 999,
+            "Nome": "GolReserva",
+            "Posicao": "Goleiro",
+            "Clube": "CRU",
+            "Preco": 4.0,
+            "Media_Ajustada": 12.0,
+            "Upside": 25.0,
+            "Luxury_Gain": 10.0,
+        }
+    )
+
+    # Em caso de ganho 0 em todas as posições de linha, desempata priorizando Atacante > Meia > Defesa
+    for pos, r in reservas.items():
+        if pos != "Goleiro":
+            r["Media_Ajustada"] = 1.0
+            r["Upside"] = 1.0
+            r["Luxury_Gain"] = 0.0
+
+    chosen = optimizer.select_best_super_sub(reservas, selected_df, captain_id=cap_id)
+    assert chosen == "Atacante"
+    assert chosen != "Goleiro"
+    assert optimizer.compute_luxury_gain("Goleiro", 12.0, 25.0, 60.0, 5.0, 1) == 0.0

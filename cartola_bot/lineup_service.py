@@ -8,6 +8,7 @@ from datetime import datetime
 import pandas as pd
 
 from cartola_bot.gsheets_manager import load_official_team, save_official_team
+from cartola_bot.solver import TeamOptimizer
 
 POS_ID_TO_NAME = {
     1: "Goleiro",
@@ -451,10 +452,16 @@ def _build_team_snapshot_from_payload(
             r_series["Worst_Starter_XP"] = worst_starter_xp
             r_xp = float(r_series.get("Media_Ajustada", 0.0) or 0.0)
             r_up = float(r_series.get("Upside", r_xp) or r_xp)
-            r_series["Expected_Gain"] = round(
-                max(0.0, (r_up - worst_starter_xp) * 0.35 + max(0.0, r_xp - worst_starter_xp) * 0.25), 2
+            gain = TeamOptimizer.compute_luxury_gain(
+                pos=pos,
+                res_xp=r_xp,
+                res_upside=r_up,
+                sg_prob_pct=r_series.get("SG_Prob"),
+                worst_target_xp=worst_starter_xp,
+                n_non_cap_starters=len(non_cap_pos),
             )
-            r_series["Luxury_Gain"] = r_series["Expected_Gain"]
+            r_series["Expected_Gain"] = gain
+            r_series["Luxury_Gain"] = gain
             reserves_dict[pos] = r_series
             if super_sub_id and int(r_id) == int(super_sub_id):
                 super_sub_pos = pos
@@ -632,7 +639,14 @@ def sync_team_from_globo(
             r_series["Worst_Starter_XP"] = worst_starter_xp
             r_xp = float(r_series.get("Media_Ajustada", 0.0) or 0.0)
             r_up = float(r_series.get("Upside", r_xp) or r_xp)
-            gain = round(max(0.0, (r_up - worst_starter_xp) * 0.35 + max(0.0, r_xp - worst_starter_xp) * 0.25), 2)
+            gain = TeamOptimizer.compute_luxury_gain(
+                pos=pos,
+                res_xp=r_xp,
+                res_upside=r_up,
+                sg_prob_pct=r_series.get("SG_Prob"),
+                worst_target_xp=worst_starter_xp,
+                n_non_cap_starters=len(non_cap_pos),
+            )
             r_series["Expected_Gain"] = gain
             r_series["Luxury_Gain"] = gain
             reserves_dict[pos] = r_series
