@@ -137,11 +137,22 @@ def test_apptest_auth_gate_and_simulator_renders_live_round_35_without_errors(mo
     assert len(at.tabs) == 5
     assert "Simulador (R35)" in [r for r in at.sidebar.radio[0].format_func("simulador").split("\n")][0]
 
-    # Alterna visualização para Campinho 2D e depois Tabela
-    view_radio = [r for r in at.radio if r.key == "team_view_mode_selector"][0]
-    view_radio.set_value("pitch").run()
+    # Valida que 'Meu Time' e 'Ao Vivo' abrem com Campinho 2D ('pitch') como visualização primária
+    view_radio = [r for r in at.radio if r.key == "team_view_mode_v2"][0]
+    assert view_radio.value == "pitch"
+    live_radio = [r for r in at.radio if r.key == "live_view_mode_v1"][0]
+    assert live_radio.value == "pitch"
+
+    # Alterna visualizações em Meu Time e Ao Vivo (Cards e Tabela)
+    view_radio.set_value("cards").run()
     assert not at.exception
     view_radio.set_value("table").run()
+    assert not at.exception
+
+    live_radio = [r for r in at.radio if r.key == "live_view_mode_v1"][0]
+    live_radio.set_value("cards").run()
+    assert not at.exception
+    live_radio.set_value("table").run()
     assert not at.exception
 
     # Testa troca de estratégia no Simulador (equilibrado e valorizacao)
@@ -163,7 +174,8 @@ def test_apptest_auth_gate_and_simulator_renders_live_round_35_without_errors(mo
     assert not at.exception
     assert any("Escalação Ideal por Formação" in m.value for m in at.markdown)
 
-    # Alterna para Modo Oficial na Rodada 35 com time puxado da API pública da Globo (sem travar na R32)
+    # Alterna para Modo Oficial na Rodada 35 com Goleiro (101) como reserva de luxo salvo:
+    # sistema deve corrigir automaticamente para jogador de linha (Atacante) evitando Goleiro.
     monkeypatch.setattr(
         "cartola_bot.api.CartolaAPI.get_public_team",
         lambda self, time_id=142227, rodada=None: {
@@ -173,11 +185,14 @@ def test_apptest_auth_gate_and_simulator_renders_live_round_35_without_errors(mo
             "atletas": [100, 103, 104, 108, 109, 113, 114, 115, 120, 121, 122, 127],
             "capitao_id": 122,
             "reservas": {"1": 101, "5": 123},
-            "reserva_luxo_id": 123,
+            "reserva_luxo_id": 101,
         },
     )
     mode_radio = [r for r in at.sidebar.radio if r.key == "app_mode_radio"][0]
     mode_radio.set_value("oficial").run()
     assert not at.exception
     assert any("Rodada 35" in s.value for s in at.success)
+    super_sel = [s for s in at.selectbox if s.key == "quick_super_sub_select_v2"][0]
+    assert super_sel.value != "Goleiro"
+    assert any("Reserva de Luxo ajustado automaticamente" in i.value for i in at.info)
 

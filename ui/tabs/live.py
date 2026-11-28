@@ -5,7 +5,7 @@ import streamlit as st
 
 from cartola_bot.backtesting import save_round_snapshot
 from cartola_bot.lineup_service import compute_live_effective_points, order_defensive_line
-from ui.components import render_live_player_card
+from ui.components import render_live_player_card, render_live_tactical_pitch
 
 
 def _render_live_body(
@@ -180,73 +180,99 @@ def _render_live_body(
             }
         )
 
-    with st.expander("📊 Ver Tabela Detalhada de Parciais e Scouts", expanded=False):
+    live_view_mode = st.radio(
+        "Visualização Ao Vivo:",
+        options=["pitch", "cards", "table"],
+        format_func=lambda x: (
+            "🟩 Campinho 2D Ao Vivo"
+            if x == "pitch"
+            else ("🃏 Cards Detalhados" if x == "cards" else "📊 Tabela de Scouts")
+        ),
+        horizontal=True,
+        label_visibility="collapsed",
+        key="live_view_mode_v1",
+    )
+
+    if live_view_mode == "pitch":
+        render_live_tactical_pitch(
+            selected_df=selected_df,
+            reservas=reservas,
+            pontuados=pontuados,
+            captain_id=captain_id,
+            super_sub_pos=best_res_pos,
+            live_summary=live_summary,
+        )
+    elif live_view_mode == "table":
         st.dataframe(pd.DataFrame(live_rows), use_container_width=True, hide_index=True)
+    else:
+        # ATAQUE AO VIVO
+        atacantes = selected_df[selected_df["Posicao"] == "Atacante"]
+        if not atacantes.empty:
+            st.html('<div class="sector-header">⚡ ATAQUE AO VIVO</div>')
+            cols_ata = st.columns(len(atacantes))
+            for idx, (_, p) in enumerate(atacantes.iterrows()):
+                with cols_ata[idx]:
+                    pinfo = pontuados.get(str(int(p["ID"])))
+                    render_live_player_card(p, pinfo=pinfo, is_captain=(int(p["ID"]) == int(captain_id)))
 
-    # ATAQUE AO VIVO
-    atacantes = selected_df[selected_df["Posicao"] == "Atacante"]
-    if not atacantes.empty:
-        st.html('<div class="sector-header">⚡ ATAQUE AO VIVO</div>')
-        cols_ata = st.columns(len(atacantes))
-        for idx, (_, p) in enumerate(atacantes.iterrows()):
-            with cols_ata[idx]:
-                pinfo = pontuados.get(str(int(p["ID"])))
-                render_live_player_card(p, pinfo=pinfo, is_captain=(int(p["ID"]) == int(captain_id)))
+        # MEIO-CAMPO AO VIVO
+        meias = selected_df[selected_df["Posicao"] == "Meia"]
+        if not meias.empty:
+            st.html('<div class="sector-header">🎯 MEIO-CAMPO AO VIVO</div>')
+            cols_mei = st.columns(len(meias))
+            for idx, (_, p) in enumerate(meias.iterrows()):
+                with cols_mei[idx]:
+                    pinfo = pontuados.get(str(int(p["ID"])))
+                    render_live_player_card(p, pinfo=pinfo, is_captain=(int(p["ID"]) == int(captain_id)))
 
-    # MEIO-CAMPO AO VIVO
-    meias = selected_df[selected_df["Posicao"] == "Meia"]
-    if not meias.empty:
-        st.html('<div class="sector-header">🎯 MEIO-CAMPO AO VIVO</div>')
-        cols_mei = st.columns(len(meias))
-        for idx, (_, p) in enumerate(meias.iterrows()):
-            with cols_mei[idx]:
-                pinfo = pontuados.get(str(int(p["ID"])))
-                render_live_player_card(p, pinfo=pinfo, is_captain=(int(p["ID"]) == int(captain_id)))
+        # DEFESA AO VIVO
+        defesa_raw = selected_df[selected_df["Posicao"].isin(["Lateral", "Zagueiro"])]
+        if not defesa_raw.empty:
+            defesa = order_defensive_line(defesa_raw)
+            st.html('<div class="sector-header">🛡️ LINHA DEFENSIVA AO VIVO</div>')
+            cols_def = st.columns(len(defesa))
+            for idx, (_, p) in enumerate(defesa.iterrows()):
+                with cols_def[idx]:
+                    pinfo = pontuados.get(str(int(p["ID"])))
+                    render_live_player_card(p, pinfo=pinfo, is_captain=(int(p["ID"]) == int(captain_id)))
 
-    # DEFESA AO VIVO
-    defesa_raw = selected_df[selected_df["Posicao"].isin(["Lateral", "Zagueiro"])]
-    if not defesa_raw.empty:
-        defesa = order_defensive_line(defesa_raw)
-        st.html('<div class="sector-header">🛡️ LINHA DEFENSIVA AO VIVO</div>')
-        cols_def = st.columns(len(defesa))
-        for idx, (_, p) in enumerate(defesa.iterrows()):
-            with cols_def[idx]:
-                pinfo = pontuados.get(str(int(p["ID"])))
-                render_live_player_card(p, pinfo=pinfo, is_captain=(int(p["ID"]) == int(captain_id)))
+        # GOLEIRO & TÉCNICO AO VIVO
+        gol_tec = selected_df[selected_df["Posicao"].isin(["Goleiro", "Técnico"])]
+        if not gol_tec.empty:
+            st.html('<div class="sector-header">🧤 GOLEIRO & COMANDO TÉCNICO AO VIVO</div>')
+            cols_base = st.columns([1, 1, 1, 1])
+            goleiro_df = selected_df[selected_df["Posicao"] == "Goleiro"]
+            tecnico_df = selected_df[selected_df["Posicao"] == "Técnico"]
 
-    # GOLEIRO & TÉCNICO AO VIVO
-    gol_tec = selected_df[selected_df["Posicao"].isin(["Goleiro", "Técnico"])]
-    if not gol_tec.empty:
-        st.html('<div class="sector-header">🧤 GOLEIRO & COMANDO TÉCNICO AO VIVO</div>')
-        cols_base = st.columns([1, 1, 1, 1])
-        goleiro_df = selected_df[selected_df["Posicao"] == "Goleiro"]
-        tecnico_df = selected_df[selected_df["Posicao"] == "Técnico"]
+            with cols_base[1]:
+                if not goleiro_df.empty:
+                    gp = goleiro_df.iloc[0]
+                    render_live_player_card(
+                        gp, pinfo=pontuados.get(str(int(gp["ID"]))), is_captain=(int(gp["ID"]) == int(captain_id))
+                    )
+            with cols_base[2]:
+                if not tecnico_df.empty:
+                    tp = tecnico_df.iloc[0]
+                    render_live_player_card(tp, pinfo=pontuados.get(str(int(tp["ID"]))), is_captain=False)
 
-        with cols_base[1]:
-            if not goleiro_df.empty:
-                gp = goleiro_df.iloc[0]
-                render_live_player_card(
-                    gp, pinfo=pontuados.get(str(int(gp["ID"]))), is_captain=(int(gp["ID"]) == int(captain_id))
-                )
-        with cols_base[2]:
-            if not tecnico_df.empty:
-                tp = tecnico_df.iloc[0]
-                render_live_player_card(tp, pinfo=pontuados.get(str(int(tp["ID"]))), is_captain=False)
+        # BANCO DE RESERVAS AO VIVO (5 colunas fixas)
+        if reservas:
+            st.markdown("---")
+            st.html('<div class="sector-header">🔄 BANCO DE RESERVAS AO VIVO</div>')
+            res_cols = st.columns(5)
+            for idx, pos in enumerate(["Goleiro", "Lateral", "Zagueiro", "Meia", "Atacante"]):
+                with res_cols[idx]:
+                    if pos in reservas and hasattr(reservas[pos], "get"):
+                        r = reservas[pos]
+                        is_super = pos == best_res_pos
+                        rpinfo = pontuados.get(str(int(r["ID"])))
+                        render_live_player_card(r, pinfo=rpinfo, is_super_sub=is_super)
+                    else:
+                        st.caption(f"Sem reserva ({pos})")
 
-    # BANCO DE RESERVAS AO VIVO (5 colunas fixas)
-    if reservas:
-        st.markdown("---")
-        st.html('<div class="sector-header">🔄 BANCO DE RESERVAS AO VIVO</div>')
-        res_cols = st.columns(5)
-        for idx, pos in enumerate(["Goleiro", "Lateral", "Zagueiro", "Meia", "Atacante"]):
-            with res_cols[idx]:
-                if pos in reservas and hasattr(reservas[pos], "get"):
-                    r = reservas[pos]
-                    is_super = pos == best_res_pos
-                    rpinfo = pontuados.get(str(int(r["ID"])))
-                    render_live_player_card(r, pinfo=rpinfo, is_super_sub=is_super)
-                else:
-                    st.caption(f"Sem reserva ({pos})")
+    if live_view_mode != "table":
+        with st.expander("📊 Ver Tabela Detalhada de Parciais e Scouts", expanded=False):
+            st.dataframe(pd.DataFrame(live_rows), use_container_width=True, hide_index=True)
 
 
 _fragment = getattr(st, "fragment", getattr(st, "experimental_fragment", None))

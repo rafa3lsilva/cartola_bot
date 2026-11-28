@@ -322,6 +322,170 @@ def render_tactical_pitch(selected_df, reservas, captain_id, super_sub_pos=None)
     )
 
 
+def render_live_tactical_pitch(
+    selected_df,
+    reservas,
+    pontuados,
+    captain_id,
+    super_sub_pos=None,
+    live_summary=None,
+):
+    """Renderiza Campinho 2D Ao Vivo Dark Pro com parciais, scouts e trocas automáticas."""
+    if selected_df is None or selected_df.empty:
+        return
+
+    swapped_out_ids: set[int] = set()
+    swapped_in_ids: set[int] = set()
+    if live_summary:
+        for sw in live_summary.get("absence_swaps", []):
+            swapped_out_ids.add(int(sw["out_id"]))
+            swapped_in_ids.add(int(sw["in_id"]))
+        lux = live_summary.get("luxury_swap")
+        if lux:
+            swapped_out_ids.add(int(lux["out_id"]))
+            swapped_in_ids.add(int(lux["in_id"]))
+
+    def _build_live_node_html(p_row, is_cap=False, is_super=False):
+        a_id = int(p_row["ID"])
+        nome = esc(p_row.get("Nome", "Sem Nome"))
+        clube = esc(p_row.get("Clube", ""))
+        pos = esc(str(p_row.get("Posicao", ""))[:3].upper())
+        foto = safe_url(p_row.get("Foto", ""), fallback=DEFAULT_SILHOUETTE)
+        escudo = safe_url(p_row.get("Escudo", ""))
+        escudo_img = (
+            f'<img src="{escudo}" style="width:14px;height:14px;vertical-align:middle;margin-right:3px;"/>'
+            if escudo
+            else ""
+        )
+
+        pinfo = pontuados.get(str(a_id)) if pontuados else None
+        preco_p = float(p_row.get("Preco", 10.0) or 10.0)
+        min_val = float(p_row.get("Min_Val", preco_p * 0.37) or preco_p * 0.37)
+        xp_exp = float(p_row.get("Media_Ajustada", 0.0) or 0.0) * (1.5 if is_cap else 1.0)
+
+        cls = "pitch-node"
+        if a_id in swapped_out_ids:
+            cls += " pitch-node-sub-out"
+        elif a_id in swapped_in_ids:
+            cls += " pitch-node-sub-in"
+        elif is_cap:
+            cls += " pitch-node-captain"
+        elif is_super:
+            cls += " pitch-node-super"
+
+        tags_list = []
+        if is_cap:
+            tags_list.append('<span style="font-size:0.58rem;font-weight:900;color:#fbbf24;">👑 CAP 1.5x</span>')
+        elif is_super:
+            tags_list.append('<span style="font-size:0.58rem;font-weight:900;color:#34d399;">⭐ LUXO</span>')
+        if a_id in swapped_in_ids:
+            tags_list.append('<span style="font-size:0.56rem;font-weight:900;color:#38bdf8;">🔄 ENTROU</span>')
+        elif a_id in swapped_out_ids:
+            tags_list.append('<span style="font-size:0.56rem;font-weight:900;color:#94a3b8;">⏬ SAIU</span>')
+        tag_html = f'<div>{" ".join(tags_list)}</div>' if tags_list else ""
+
+        if pinfo is not None:
+            pts_bruto = float(pinfo.get("pontuacao", 0.0) or 0.0)
+            pts_calc = pts_bruto * 1.5 if is_cap else pts_bruto
+            pts_color = "#34d399" if pts_calc >= 0 else "#f87171"
+            val_icon = "📈" if pts_bruto >= min_val else "📉"
+            score_pill = (
+                f'<div class="pitch-xp-pill" style="color:{pts_color};border-color:{pts_color}55;background:{pts_color}18;">'
+                f'{pts_calc:+.2f} pts {val_icon}</div>'
+            )
+
+            scouts_raw = pinfo.get("scout") or {}
+            mini_chips = []
+            for key, icon in (
+                ("G", "⚽"),
+                ("A", "🎯"),
+                ("DS", "🛡️"),
+                ("DE", "🧤"),
+                ("SG", "🟩"),
+                ("CA", "🟨"),
+                ("CV", "🟥"),
+                ("GS", "🥅"),
+            ):
+                val = scouts_raw.get(key)
+                if val:
+                    label = icon if key in ("SG",) else f"{icon}{esc(val)}"
+                    mini_chips.append(f'<span class="scout-chip">{label}</span>')
+            chips_html = f'<div class="pitch-live-chips">{"".join(mini_chips[:4])}</div>' if mini_chips else ""
+        else:
+            score_pill = f'<div class="pitch-xp-pill" style="color:#94a3b8;border-color:#475569;">⏳ xP {xp_exp:.1f}</div>'
+            chips_html = ""
+
+        return (
+            f'<div class="{cls}" title="{nome} ({clube})">'
+            f'{tag_html}'
+            f'<img src="{foto}" class="pitch-avatar" onerror="this.src=\'{DEFAULT_SILHOUETTE}\';"/>'
+            f'<div class="pitch-label">{nome}</div>'
+            f'<div class="pitch-meta">{escudo_img}{clube} • {pos}</div>'
+            f'{score_pill}'
+            f'{chips_html}'
+            f'</div>'
+        )
+
+    ata_df = selected_df[selected_df["Posicao"] == "Atacante"]
+    mei_df = selected_df[selected_df["Posicao"] == "Meia"]
+    def_raw = selected_df[selected_df["Posicao"].isin(["Lateral", "Zagueiro"])]
+    def_df = order_defensive_line(def_raw) if not def_raw.empty else def_raw
+    gol_df = selected_df[selected_df["Posicao"] == "Goleiro"]
+    tec_df = selected_df[selected_df["Posicao"] == "Técnico"]
+
+    rows_html = []
+    for sector_df in (ata_df, mei_df, def_df, gol_df):
+        if sector_df is not None and not sector_df.empty:
+            nodes = []
+            for _, p in sector_df.iterrows():
+                is_cap = captain_id is not None and int(p["ID"]) == int(captain_id)
+                nodes.append(_build_live_node_html(p, is_cap=is_cap))
+            rows_html.append(f'<div class="pitch-row">{"".join(nodes)}</div>')
+
+    coach_html = ""
+    if not tec_df.empty:
+        t = tec_df.iloc[0]
+        t_id = int(t["ID"])
+        t_nome = esc(t.get("Nome", ""))
+        t_clube = esc(t.get("Clube", ""))
+        t_info = pontuados.get(str(t_id)) if pontuados else None
+        t_pts = f"{float(t_info.get('pontuacao', 0.0)):+.2f} pts" if t_info is not None else f"⏳ xP {float(t.get('Media_Ajustada', 0.0)):.2f}"
+        coach_html = (
+            f'<div style="display:flex;justify-content:center;margin-top:8px;position:relative;z-index:2;">'
+            f'<span style="background:rgba(15,23,42,0.9);border:1px solid #475569;border-radius:10px;'
+            f'padding:6px 14px;font-size:0.78rem;color:#e2e8f0;">'
+            f'👔 <b>Técnico:</b> {t_nome} ({t_clube}) • <b>{t_pts}</b>'
+            f'</span></div>'
+        )
+
+    bench_html = ""
+    if reservas:
+        bench_nodes = []
+        for pos in ["Goleiro", "Lateral", "Zagueiro", "Meia", "Atacante"]:
+            if pos in reservas and hasattr(reservas[pos], "get"):
+                bench_nodes.append(_build_live_node_html(reservas[pos], is_super=(pos == super_sub_pos)))
+        if bench_nodes:
+            bench_html = (
+                '<div class="pitch-bench-strip">'
+                '<div style="font-size:0.78rem;font-weight:800;color:#94a3b8;text-transform:uppercase;'
+                'margin-bottom:8px;text-align:center;">🔄 Banco de Reservas Ao Vivo</div>'
+                f'<div class="pitch-row" style="margin:0;">{"".join(bench_nodes)}</div>'
+                '</div>'
+            )
+
+    st.html(
+        f'<div class="pitch-wrapper">'
+        f'<div class="pitch-penalty-top"></div>'
+        f'<div class="pitch-midline"></div>'
+        f'<div class="pitch-center-circle"></div>'
+        f'<div class="pitch-penalty-bottom"></div>'
+        f'{"".join(rows_html)}'
+        f'{coach_html}'
+        f'</div>'
+        f'{bench_html}'
+    )
+
+
 def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False):
     """Renderiza um card visual de acompanhamento ao vivo com sanitização anti-XSS."""
     nome = esc(p.get("Nome", "Sem Nome"))

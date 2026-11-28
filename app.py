@@ -148,7 +148,15 @@ def fetch_account_summary_cached(token: str, public_team_id: int | None):
 
 
 def _clear_custom_edits():
-    for k in ("custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"):
+    for k in (
+        "custom_starters_df",
+        "custom_reserves",
+        "custom_super_sub_pos",
+        "select_captain_change",
+        "quick_captain_id_select",
+        "quick_super_sub_pos_select",
+        "quick_super_sub_select_v2",
+    ):
         st.session_state.pop(k, None)
 
 
@@ -657,7 +665,14 @@ def main():
                             r_series["Worst_Starter_XP"] = worst_xp
                             r_xp = float(r_series.get("Media_Ajustada", 0.0) or 0.0)
                             r_up = float(r_series.get("Upside", r_xp) or r_xp)
-                            gain = round(max(0.0, (r_up - worst_xp) * 0.35 + max(0.0, r_xp - worst_xp) * 0.25), 2)
+                            gain = TeamOptimizer.compute_luxury_gain(
+                                pos=pos,
+                                res_xp=r_xp,
+                                res_upside=r_up,
+                                sg_prob_pct=r_series.get("SG_Prob"),
+                                worst_target_xp=worst_xp,
+                                n_non_cap_starters=len(non_cap),
+                            )
                             r_series["Expected_Gain"] = gain
                             r_series["Luxury_Gain"] = gain
                             reservas[pos] = r_series
@@ -770,18 +785,31 @@ def main():
                     st.rerun()
 
             with ctrl_c2:
+                replaced_gk_super_sub = False
                 if reservas:
                     all_reservas = {k: v for k, v in reservas.items() if hasattr(v, "get")}
                     sub_res_keys = list(all_reservas.keys())
+                    outfield_res_keys = [k for k in sub_res_keys if k != "Goleiro"]
                     auto_best_super = optimizer.select_best_super_sub(all_reservas, selected_df, captain_id=captain_id)
-                    default_super_pos = (
-                        official_super_sub_pos
-                        if app_mode == "oficial" and official_super_sub_pos in sub_res_keys
-                        else (auto_best_super or (sub_res_keys[0] if sub_res_keys else "Atacante"))
-                    )
+
+                    if app_mode == "oficial" and official_super_sub_pos in sub_res_keys:
+                        if official_super_sub_pos == "Goleiro" and outfield_res_keys:
+                            default_super_pos = auto_best_super or outfield_res_keys[0]
+                            replaced_gk_super_sub = True
+                            has_draft_edits = True
+                        else:
+                            default_super_pos = official_super_sub_pos
+                    else:
+                        default_super_pos = auto_best_super or (sub_res_keys[0] if sub_res_keys else "Atacante")
+
+                    if "custom_super_sub_pos" not in st.session_state:
+                        if st.session_state.get("quick_super_sub_select_v2") == "Goleiro" and outfield_res_keys:
+                            st.session_state.pop("quick_super_sub_select_v2", None)
+
                     super_sub_pos_chosen = st.session_state.get("custom_super_sub_pos", default_super_pos)
                     if super_sub_pos_chosen not in sub_res_keys:
                         super_sub_pos_chosen = auto_best_super or (sub_res_keys[0] if sub_res_keys else "Meia")
+
                     curr_res_idx = sub_res_keys.index(super_sub_pos_chosen) if super_sub_pos_chosen in sub_res_keys else 0
                     chosen_pos = st.selectbox(
                         "⭐ Reserva de Luxo (Banco):",
@@ -793,7 +821,7 @@ def main():
                             if p_key in ares
                             else str(p_key)
                         ),
-                        key="quick_super_sub_pos_select",
+                        key="quick_super_sub_select_v2",
                     )
                     if chosen_pos != super_sub_pos_chosen:
                         st.session_state["custom_super_sub_pos"] = chosen_pos
@@ -850,6 +878,13 @@ def main():
             st.warning(
                 f"⚠️ **Atenção ao Cofre:** O custo dos titulares (**C$ {total_cost:.2f}**) ultrapassa o patrimônio da sua conta Globo "
                 f"(**C$ {patrimonio_real:.2f}**). Ajuste o orçamento e reotimize antes de enviar."
+            )
+
+        if replaced_gk_super_sub:
+            st.info(
+                f"🛡️ **Reserva de Luxo ajustado automaticamente:** O time salvo tinha **Goleiro** no Reserva de Luxo "
+                f"(alto risco de perda de SG) e foi redefinido para **{super_sub_pos_chosen} ({super_sub_name})**. "
+                "Clique em **🚀 Escalar na Globo** ou **💾 Salvar Oficial** para gravar a mudança."
             )
 
         # Monitor Automático de Alterações de Última Hora

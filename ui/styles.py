@@ -335,6 +335,21 @@ def inject_custom_css() -> None:
             border: 2px solid #10b981;
             box-shadow: 0 0 14px rgba(16, 185, 129, 0.35);
         }
+        .pitch-node-sub-in {
+            border: 2px solid #38bdf8;
+            box-shadow: 0 0 14px rgba(56, 189, 248, 0.35);
+        }
+        .pitch-node-sub-out {
+            opacity: 0.62;
+            border: 1px dashed #64748b;
+        }
+        .pitch-live-chips {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 2px;
+            margin-top: 4px;
+        }
         .pitch-avatar {
             width: 44px;
             height: 44px;

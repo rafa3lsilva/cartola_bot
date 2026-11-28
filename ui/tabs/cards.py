@@ -14,16 +14,16 @@ def render_cards_tab(
     super_sub_pos_chosen,
     app_mode,
 ):
-    """Aba principal 'Meu Time' com alternador Cards Táticos | Campinho 2D | Tabela e Banco de Reservas."""
+    """Aba principal 'Meu Time' com alternador Campinho 2D (primário) | Cards Táticos | Tabela e Banco de Reservas."""
     view_mode = st.radio(
         "Visualização do Time:",
-        options=["cards", "pitch", "table"],
+        options=["pitch", "cards", "table"],
         format_func=lambda x: (
-            "🃏 Cards Táticos" if x == "cards" else ("🟩 Campinho 2D" if x == "pitch" else "📊 Tabela Detalhada")
+            "🟩 Campinho 2D" if x == "pitch" else ("🃏 Cards Táticos" if x == "cards" else "📊 Tabela Detalhada")
         ),
         horizontal=True,
         label_visibility="collapsed",
-        key="team_view_mode_selector",
+        key="team_view_mode_v2",
     )
 
     if view_mode == "pitch":
