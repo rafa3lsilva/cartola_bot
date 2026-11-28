@@ -4,6 +4,7 @@ import pytest
 
 from cartola_bot.api import CartolaAPI
 from cartola_bot.security import (
+    _find_secret_recursive,
     clean_bearer_token,
     decrypt_secret,
     encrypt_secret,
@@ -103,3 +104,18 @@ def test_clean_bearer_token_and_api_headers_strip_bearer_prefix():
         assert kwargs["headers"]["Authorization"] == "Bearer eyJabc123"
         assert kwargs["headers"]["X-GLB-Token"] == "eyJabc123"
         assert kwargs["cookies"]["GLBID"] == "eyJabc123"
+
+
+def test_find_secret_recursive_supports_root_uppercase_and_nested_toml():
+    assert _find_secret_recursive({"app_password": "  abc123  "}, "app_password") == "abc123"
+    assert _find_secret_recursive({"APP_PASSWORD": "upper"}, "app_password") == "upper"
+    nested = {
+        "connections": {
+            "gsheets": {
+                "spreadsheet": "https://docs.google.com/...",
+                "app_password": "nested-password",
+            }
+        }
+    }
+    assert _find_secret_recursive(nested, "app_password") == "nested-password"
+    assert _find_secret_recursive({"connections": {"gsheets": {"spreadsheet": "url"}}}, "app_password") == ""

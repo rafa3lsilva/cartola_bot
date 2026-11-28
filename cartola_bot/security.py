@@ -60,15 +60,38 @@ def is_streamlit_runtime_active() -> bool:
     return False
 
 
+def _find_secret_recursive(mapping, target_key: str) -> str:
+    """Busca chave de forma case-insensitive na raiz do mapping e depois em sub-seções TOML."""
+    if not hasattr(mapping, "items"):
+        return ""
+    target_lower = target_key.lower()
+
+    # 1. Busca na raiz (case-insensitive)
+    for k, v in mapping.items():
+        if str(k).lower() == target_lower and not hasattr(v, "items"):
+            val = str(v).strip() if v is not None else ""
+            if val:
+                return val
+
+    # 2. Busca recursiva em sub-seções (ex.: caso app_password tenha sido colada abaixo de [connections.gsheets])
+    for _, v in mapping.items():
+        if hasattr(v, "items"):
+            found = _find_secret_recursive(v, target_key)
+            if found:
+                return found
+
+    return ""
+
+
 def _read_secret_or_env(secret_key: str, env_key: str) -> str:
-    """Lê configuração prioritariamente de st.secrets e faz fallback para variável de ambiente."""
+    """Lê configuração prioritariamente de st.secrets (inclusive sub-seções) e faz fallback para env."""
     try:
         import streamlit as st
 
         if hasattr(st, "secrets"):
-            val = st.secrets.get(secret_key, "")
-            if val is not None and str(val).strip():
-                return str(val).strip()
+            found = _find_secret_recursive(st.secrets, secret_key)
+            if found:
+                return found
     except Exception:
         pass
     return os.environ.get(env_key, "").strip()
@@ -219,8 +242,8 @@ def require_app_auth() -> bool:
             st.error("⚠️ Configure `app_password` antes de liberar o painel.")
             st.code('app_password = "SUA_SENHA_FORTE_AQUI"', language="toml")
             st.caption(
-                "No Streamlit Cloud: **Manage app → Settings → Secrets**. "
-                "Localmente: adicione em `.streamlit/secrets.toml` ou exporte `CARTOLA_APP_PASSWORD`."
+                "No Streamlit Cloud: **Manage app → Settings → Secrets** — coloque `app_password = ...` na **1ª linha** "
+                "(acima de `[connections.gsheets]`). Localmente: adicione em `.streamlit/secrets.toml` ou exporte `CARTOLA_APP_PASSWORD`."
             )
         return False
 
@@ -252,15 +275,22 @@ def require_app_auth() -> bool:
                 st.rerun()
             return False
 
-        with st.form("app_master_auth_form", clear_on_submit=True):
-            typed_pwd = st.text_input("🔐 Senha Mestra:", type="password", placeholder="Digite sua senha...")
+        with st.form("app_master_auth_form", clear_on_submit=False):
+            typed_pwd = st.text_input(
+                "🔐 Senha Mestra:",
+                type="password",
+                placeholder="Digite sua senha...",
+                key="master_pwd_input",
+            )
             submitted = st.form_submit_button("🔓 Desbloquear Painel", type="primary", use_container_width=True)
 
         if submitted:
-            if typed_pwd and hmac.compare_digest(typed_pwd.encode("utf-8"), configured_pwd.encode("utf-8")):
+            clean_typed = (typed_pwd or "").strip()
+            if clean_typed and hmac.compare_digest(clean_typed.encode("utf-8"), configured_pwd.encode("utf-8")):
                 st.session_state["app_authenticated"] = True
                 st.session_state["failed_auth_count"] = 0
                 st.session_state["auth_lock_until"] = 0.0
+                st.session_state.pop("master_pwd_input", None)
                 st.rerun()
             else:
                 failed_count += 1
