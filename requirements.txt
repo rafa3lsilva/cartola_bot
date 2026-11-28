@@ -7,3 +7,4 @@ matplotlib
 streamlit
 st-gsheets-connection
 gspread
+cryptography>=42.0.0

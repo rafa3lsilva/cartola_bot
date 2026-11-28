@@ -1,6 +1,5 @@
-"""Componentes visuais (cards e telas) do Cartola FC Optimizer Pro."""
+"""Componentes visuais (cards, campinho 2D e telas) do Cartola FC Optimizer Pro."""
 
-import time
 from datetime import datetime
 
 import pandas as pd
@@ -8,52 +7,70 @@ import streamlit as st
 
 from cartola_bot.auth_manager import AuthManager
 from cartola_bot.gsheets_manager import save_official_team
-from cartola_bot.lineup_service import sync_team_from_globo
+from cartola_bot.lineup_service import order_defensive_line, sync_team_from_globo
+from cartola_bot.security import clean_bearer_token, esc, safe_url
+
+DEFAULT_SILHOUETTE = "https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png"
 
 
-def sync_team_from_globo_ui(api, token, rodada_num, mercado_data, partidas_data, scorer):
+def sync_team_from_globo_ui(api, token, rodada_num, mercado_data, partidas_data, scorer, formations_cfg=None):
     """Wrapper de UI para sincronização com a Globo e atualização do session_state."""
-    ok, msg, meta = sync_team_from_globo(api, token, rodada_num, mercado_data, partidas_data, scorer)
+    ok, msg, meta = sync_team_from_globo(
+        api,
+        token,
+        rodada_num,
+        mercado_data,
+        partidas_data,
+        scorer,
+        formations_cfg=formations_cfg,
+    )
     if ok:
-        for key in ("custom_starters_df", "custom_reserves", "custom_super_sub_pos"):
-            if key in st.session_state:
-                del st.session_state[key]
+        for key in ("custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"):
+            st.session_state.pop(key, None)
         if meta.get("patrimonio") is not None and st.session_state.get("cartola_session"):
             st.session_state["cartola_session"]["patrimonio"] = meta["patrimonio"]
+        if meta.get("cloud_error") == "readonly":
+            st.toast("Escalação sincronizada localmente (Google Sheets em modo leitura).", icon="💾")
+        elif meta.get("saved_cloud"):
+            st.toast("Escalação sincronizada com a Globo e Google Sheets!", icon="☁️")
     return ok, msg
 
 
 def render_market_player_card(p):
-    """Renderiza card visual no mercado de atletas com tags inteligentes."""
-    nome = p.get('Nome', 'Sem Nome')
-    pos = p.get('Posicao', '')
-    clube = p.get('Clube', '')
-    preco = p.get('Preco', 0.0)
-    xp = p.get('Media_Ajustada', 0.0)
-    confronto = p.get('Confronto', '')
-    tag = p.get('Tag', 'Boa Opção')
-    tag_color = p.get('Tag_Color', '#f59e0b')
-    raw_just = p.get('Justificativa', '')
-    just = "" if pd.isna(raw_just) or str(raw_just).lower() == 'nan' else str(raw_just)
-    sg_prob = p.get('SG_Prob', None)
-    foto = p.get('Foto', '') or "https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png"
-    escudo = p.get('Escudo', '')
+    """Renderiza card visual no mercado de atletas com sanitização anti-XSS."""
+    nome = esc(p.get("Nome", "Sem Nome"))
+    pos_abrev = esc(str(p.get("Posicao", ""))[:3].upper())
+    clube = esc(p.get("Clube", ""))
+    preco = float(p.get("Preco", 0.0) or 0.0)
+    xp = float(p.get("Media_Ajustada", 0.0) or 0.0)
+    confronto = esc(p.get("Confronto", ""))
+    tag = esc(p.get("Tag", "Boa Opção"))
+    tag_color = esc(p.get("Tag_Color", "#f59e0b"))
+    raw_just = p.get("Justificativa", "")
+    just = "" if pd.isna(raw_just) or str(raw_just).lower() == "nan" else esc(str(raw_just))
+    sg_prob = p.get("SG_Prob", None)
+    foto = safe_url(p.get("Foto", ""), fallback=DEFAULT_SILHOUETTE)
+    escudo = safe_url(p.get("Escudo", ""))
 
-    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ''
-    sg_html = f'<span class="stat-badge badge-sg">🛡️ {sg_prob:.0f}%</span>' if (sg_prob is not None and pos in ['Goleiro', 'Lateral', 'Zagueiro']) else ''
+    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ""
+    sg_html = (
+        f'<span class="stat-badge badge-sg">🛡️ {float(sg_prob):.0f}%</span>'
+        if (sg_prob is not None and str(p.get("Posicao", "")) in ["Goleiro", "Lateral", "Zagueiro"])
+        else ""
+    )
 
     html = (
         f'<div class="market-player-card">'
         f'<div style="width:100%; display:flex; justify-content:space-between; align-items:center;">'
         f'<span class="market-tag" style="background:{tag_color}20; color:{tag_color}; border:1px solid {tag_color}40;">🏷️ {tag}</span>'
-        f'<span class="stat-badge badge-pos" style="position:static;">{pos[:3].upper()}</span>'
+        f'<span class="stat-badge badge-pos" style="position:static;">{pos_abrev}</span>'
         f'</div>'
         f'<div class="card-top">'
-        f'<img src="{foto}" class="player-photo" onerror="this.src=\'https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png\';"/>'
+        f'<img src="{foto}" class="player-photo" onerror="this.src=\'{DEFAULT_SILHOUETTE}\';"/>'
         f'<div class="player-name" title="{nome}">{nome}</div>'
         f'<div class="player-club">{escudo_html}<span>{clube} • {confronto}</span></div>'
         f'</div>'
-        f'<div style="margin:4px 0; display:flex; justify-content:center; gap:2px;">'
+        f'<div class="badges-wrap" style="margin:4px 0;">'
         f'<span class="stat-badge badge-price">C$ {preco:.2f}</span>'
         f'<span class="stat-badge badge-xp">⚡ {xp:.2f}</span>'
         f'{sg_html}'
@@ -63,44 +80,60 @@ def render_market_player_card(p):
     )
     st.html(html)
 
-def render_consult_player_card(s):
-    """Renderiza card de diagnóstico individual do consultor tático."""
-    nome = s.get('Nome', 'Sem Nome')
-    pos = s.get('Posicao', '')
-    clube = s.get('Clube', '')
-    preco = s.get('Preco', 0.0)
-    xp_final = s.get('xP_Final', 0.0)
-    confronto = s.get('Confronto', '')
-    is_cap = s.get('Is_Capitao', False)
-    status_cons = s.get('Status_Consultoria', 'MANTER')
-    just = s.get('Justificativa', '')
-    sugestao = s.get('Sugestao_Troca')
-    foto = s.get('Foto', '') or "https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png"
-    escudo = s.get('Escudo', '')
 
-    if status_cons == 'MANTER':
+def render_consult_player_card(s):
+    """Renderiza card de diagnóstico individual do consultor tático com sanitização anti-XSS."""
+    nome = esc(s.get("Nome", "Sem Nome"))
+    pos = esc(s.get("Posicao", ""))
+    clube = esc(s.get("Clube", ""))
+    preco = float(s.get("Preco", 0.0) or 0.0)
+    xp_final = float(s.get("xP_Final", 0.0) or 0.0)
+    confronto = esc(s.get("Confronto", ""))
+    is_cap = bool(s.get("Is_Capitao", False))
+    status_cons = str(s.get("Status_Consultoria", "MANTER"))
+    just = esc(s.get("Justificativa", ""))
+    sugestao = s.get("Sugestao_Troca")
+    foto = safe_url(s.get("Foto", ""), fallback=DEFAULT_SILHOUETTE)
+    escudo = safe_url(s.get("Escudo", ""))
+
+    if status_cons == "MANTER":
         badge_status_html = '<span class="consult-badge consult-badge-manter">✅ MANTER</span>'
         border_color = "#10b981"
-    elif status_cons == 'ATENCAO':
+    elif status_cons == "ATENCAO":
         badge_status_html = '<span class="consult-badge consult-badge-atencao">⚠️ ATENÇÃO / APOSTA</span>'
         border_color = "#f59e0b"
     else:
         badge_status_html = '<span class="consult-badge consult-badge-trocar">❌ RECOMENDA TROCA</span>'
         border_color = "#ef4444"
 
-    cap_html = '<span style="background:#f59e0b; color:#000; font-size:0.65rem; font-weight:800; padding:2px 6px; border-radius:4px; margin-right:4px;">👑 CAPITÃO (1.5x)</span>' if is_cap else ''
-    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ''
+    cap_html = (
+        '<span style="background:#f59e0b; color:#000; font-size:0.65rem; font-weight:800; '
+        'padding:2px 6px; border-radius:4px; margin-right:4px;">👑 CAPITÃO (1.5x)</span>'
+        if is_cap
+        else ""
+    )
+    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ""
 
     swap_html = ""
     if sugestao:
-        gain_sign = "+" if sugestao['Delta_xP'] >= 0 else ""
-        price_txt = f"(Economiza C$ {sugestao['Delta_Preco']:.2f})" if sugestao['Delta_Preco'] > 0 else f"(Custa +C$ {-sugestao['Delta_Preco']:.2f})" if sugestao['Delta_Preco'] < 0 else "(Mesmo preço)"
+        gain_sign = "+" if float(sugestao["Delta_xP"]) >= 0 else ""
+        delta_p = float(sugestao["Delta_Preco"])
+        if delta_p > 0:
+            price_txt = f"(Economiza C$ {delta_p:.2f})"
+        elif delta_p < 0:
+            price_txt = f"(Custa +C$ {-delta_p:.2f})"
+        else:
+            price_txt = "(Mesmo preço)"
+
+        sug_nome = esc(sugestao.get("Nome", ""))
+        sug_clube = esc(sugestao.get("Clube", ""))
+        sug_just = esc(sugestao.get("Justificativa", ""))
         swap_html = (
             f'<div class="consult-swap-box">'
             f'<div style="font-weight:800; font-size:0.75rem; color:#38bdf8; margin-bottom:2px;">🔄 Sugestão do Modelo:</div>'
-            f'<div style="font-size:0.78rem; color:#f8fafc;">Substituir por <b>{sugestao["Nome"]}</b> ({sugestao["Clube"]} - C$ {sugestao["Preco"]:.2f})</div>'
-            f'<div style="font-size:0.72rem; color:#34d399; font-weight:700; margin-top:2px;">{gain_sign}{sugestao["Delta_xP"]:.2f} pts esperados {price_txt}</div>'
-            f'<div style="font-size:0.68rem; color:#94a3b8; margin-top:3px; font-style:italic;">{sugestao["Justificativa"]}</div>'
+            f'<div style="font-size:0.78rem; color:#f8fafc;">Substituir por <b>{sug_nome}</b> ({sug_clube} - C$ {float(sugestao["Preco"]):.2f})</div>'
+            f'<div style="font-size:0.72rem; color:#34d399; font-weight:700; margin-top:2px;">{gain_sign}{float(sugestao["Delta_xP"]):.2f} pts esperados {esc(price_txt)}</div>'
+            f'<div style="font-size:0.68rem; color:#94a3b8; margin-top:3px; font-style:italic;">{sug_just}</div>'
             f'</div>'
         )
 
@@ -111,7 +144,7 @@ def render_consult_player_card(s):
         f'{badge_status_html}'
         f'</div>'
         f'<div style="display:flex; align-items:center; width:100%; gap:10px;">'
-        f'<img src="{foto}" style="width:48px; height:48px; border-radius:50%; object-fit:cover; border:2px solid #475569;" onerror="this.src=\'https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png\';"/>'
+        f'<img src="{foto}" style="width:48px; height:48px; border-radius:50%; object-fit:cover; border:2px solid #475569;" onerror="this.src=\'{DEFAULT_SILHOUETTE}\';"/>'
         f'<div style="flex:1; text-align:left;">'
         f'<div style="font-weight:800; font-size:0.95rem; color:#f8fafc;">{nome}</div>'
         f'<div style="font-size:0.75rem; color:#94a3b8;">{escudo_html}{clube} • {confronto} • C$ {preco:.2f}</div>'
@@ -128,17 +161,18 @@ def render_consult_player_card(s):
     st.html(html)
 
 
-def render_player_card(p, is_captain=False, is_super_sub=False, sub_gain=None):
-    """Renderiza um card visual elegante para um jogador."""
-    nome = p.get('Nome', 'Sem Nome')
-    pos = p.get('Posicao', '')
-    clube = p.get('Clube', '')
-    preco = p.get('Preco', 0.0)
-    media = p.get('Media', 0.0)
-    xp_val = p.get('Media_Ajustada', 0.0) * (1.5 if is_captain else 1.0)
-    sg_prob = p.get('SG_Prob', None)
-    foto = p.get('Foto', '') or "https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png"
-    escudo = p.get('Escudo', '')
+def render_player_card(p, is_captain=False, is_super_sub=False, sub_gain=None, role_label=None):
+    """Renderiza um card visual elegante para um jogador (com sanitização anti-XSS)."""
+    nome = esc(p.get("Nome", "Sem Nome"))
+    raw_pos = str(p.get("Posicao", ""))
+    pos_abrev = esc(raw_pos[:3].upper())
+    clube = esc(p.get("Clube", ""))
+    preco = float(p.get("Preco", 0.0) or 0.0)
+    media = float(p.get("Media", p.get("Media_Ajustada", 0.0)) or 0.0)
+    xp_val = float(p.get("Media_Ajustada", 0.0) or 0.0) * (1.5 if is_captain else 1.0)
+    sg_prob = p.get("SG_Prob", None)
+    foto = safe_url(p.get("Foto", ""), fallback=DEFAULT_SILHOUETTE)
+    escudo = safe_url(p.get("Escudo", ""))
 
     card_class = "player-card"
     if is_captain:
@@ -146,25 +180,44 @@ def render_player_card(p, is_captain=False, is_super_sub=False, sub_gain=None):
     elif is_super_sub:
         card_class += " player-card-super-sub"
 
-    captain_html = '<div class="badge-captain">👑 CAPITÃO</div>' if is_captain else ''
-    super_sub_html = '<div class="badge-captain" style="background:#10b981;color:#fff;font-size:0.8rem;padding:2px 6px;border-radius:6px;box-shadow:0 0 8px rgba(16,185,129,0.5);" title="Reserva de Luxo">⭐</div>' if is_super_sub else ''
+    captain_html = '<div class="badge-captain">👑 CAPITÃO</div>' if is_captain else ""
+    super_sub_html = (
+        '<div class="badge-captain" style="background:#10b981;color:#fff;font-size:0.72rem;'
+        'padding:2px 6px;border-radius:6px;box-shadow:0 0 8px rgba(16,185,129,0.5);" '
+        'title="Reserva de Luxo">⭐ LUXO</div>'
+        if is_super_sub
+        else ""
+    )
     badge_html = super_sub_html if is_super_sub else captain_html
 
-    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ''
-    sg_html = f'<span class="stat-badge badge-sg">🛡️ {sg_prob:.0f}%</span>' if (sg_prob is not None and pos in ['Goleiro', 'Lateral', 'Zagueiro']) else ''
-    gain_html = f'<div class="swap-gain-box">Troca: +{sub_gain:.2f} pts</div>' if (sub_gain and sub_gain > 0) else '<div class="swap-gain-box"></div>'
+    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ""
+    sg_html = (
+        f'<span class="stat-badge badge-sg">🛡️ {float(sg_prob):.0f}%</span>'
+        if (sg_prob is not None and not pd.isna(sg_prob) and raw_pos in ["Goleiro", "Lateral", "Zagueiro"])
+        else ""
+    )
+
+    if is_super_sub:
+        if sub_gain and float(sub_gain) > 0:
+            gain_html = f'<div class="swap-gain-box">⭐ Luxo: +{float(sub_gain):.2f} pts</div>'
+        else:
+            gain_html = '<div class="swap-gain-box">⭐ Reserva de Luxo</div>'
+    elif role_label:
+        gain_html = f'<div class="swap-gain-box" style="color:#94a3b8;">{esc(role_label)}</div>'
+    else:
+        gain_html = '<div class="swap-gain-box"></div>'
 
     html = (
         f'<div class="{card_class}">'
         f'{badge_html}'
-        f'<div class="badge-pos">{pos[:3].upper()}</div>'
+        f'<div class="badge-pos">{pos_abrev}</div>'
         f'<div class="card-top">'
-        f'<img src="{foto}" class="player-photo" onerror="this.src=\'https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png\';"/>'
+        f'<img src="{foto}" class="player-photo" onerror="this.src=\'{DEFAULT_SILHOUETTE}\';"/>'
         f'<div class="player-name" title="{nome}">{nome}</div>'
         f'<div class="player-club">{escudo_html}<span>{clube} • Méd {media:.1f}</span></div>'
         f'</div>'
         f'<div class="card-bottom">'
-        f'<div>'
+        f'<div class="badges-wrap">'
         f'<span class="stat-badge badge-price">C$ {preco:.2f}</span>'
         f'<span class="stat-badge badge-xp">⚡ {xp_val:.2f}</span>'
         f'{sg_html}'
@@ -175,15 +228,109 @@ def render_player_card(p, is_captain=False, is_super_sub=False, sub_gain=None):
     )
     st.html(html)
 
-def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False):
-    """Renderiza um card visual de acompanhamento ao vivo com comparativo xP vs Real."""
-    nome = p.get('Nome', 'Sem Nome')
-    pos = p.get('Posicao', '')
-    clube = p.get('Clube', '')
-    foto = p.get('Foto', '') or "https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png"
-    escudo = p.get('Escudo', '')
 
-    has_played = (pinfo is not None)
+def render_tactical_pitch(selected_df, reservas, captain_id, super_sub_pos=None):
+    """Renderiza visualização em Campinho Tático 2D Dark Pro respeitando a formação atual."""
+    if selected_df is None or selected_df.empty:
+        return
+
+    def _build_node_html(p_row, is_cap=False, is_super=False):
+        nome = esc(p_row.get("Nome", "Sem Nome"))
+        clube = esc(p_row.get("Clube", ""))
+        pos = esc(str(p_row.get("Posicao", ""))[:3].upper())
+        preco = float(p_row.get("Preco", 0.0) or 0.0)
+        xp_val = float(p_row.get("Media_Ajustada", 0.0) or 0.0) * (1.5 if is_cap else 1.0)
+        foto = safe_url(p_row.get("Foto", ""), fallback=DEFAULT_SILHOUETTE)
+        escudo = safe_url(p_row.get("Escudo", ""))
+        escudo_img = f'<img src="{escudo}" style="width:14px;height:14px;vertical-align:middle;margin-right:3px;"/>' if escudo else ""
+
+        cls = "pitch-node"
+        tag = ""
+        if is_cap:
+            cls += " pitch-node-captain"
+            tag = '<div style="font-size:0.60rem;font-weight:900;color:#fbbf24;">👑 CAPITÃO</div>'
+        elif is_super:
+            cls += " pitch-node-super"
+            tag = '<div style="font-size:0.60rem;font-weight:900;color:#34d399;">⭐ LUXO</div>'
+
+        return (
+            f'<div class="{cls}" title="{nome} ({clube})">'
+            f'{tag}'
+            f'<img src="{foto}" class="pitch-avatar" onerror="this.src=\'{DEFAULT_SILHOUETTE}\';"/>'
+            f'<div class="pitch-label">{nome}</div>'
+            f'<div class="pitch-meta">{escudo_img}{clube} • {pos} • C$ {preco:.1f}</div>'
+            f'<div class="pitch-xp-pill">⚡ {xp_val:.2f}</div>'
+            f'</div>'
+        )
+
+    ata_df = selected_df[selected_df["Posicao"] == "Atacante"]
+    mei_df = selected_df[selected_df["Posicao"] == "Meia"]
+    def_raw = selected_df[selected_df["Posicao"].isin(["Lateral", "Zagueiro"])]
+    def_df = order_defensive_line(def_raw) if not def_raw.empty else def_raw
+    gol_df = selected_df[selected_df["Posicao"] == "Goleiro"]
+    tec_df = selected_df[selected_df["Posicao"] == "Técnico"]
+
+    rows_html = []
+    for sector_df in (ata_df, mei_df, def_df, gol_df):
+        if sector_df is not None and not sector_df.empty:
+            nodes = []
+            for _, p in sector_df.iterrows():
+                is_cap = captain_id is not None and int(p["ID"]) == int(captain_id)
+                nodes.append(_build_node_html(p, is_cap=is_cap))
+            rows_html.append(f'<div class="pitch-row">{"".join(nodes)}</div>')
+
+    coach_html = ""
+    if not tec_df.empty:
+        t = tec_df.iloc[0]
+        t_nome = esc(t.get("Nome", ""))
+        t_clube = esc(t.get("Clube", ""))
+        t_xp = float(t.get("Media_Ajustada", 0.0) or 0.0)
+        t_preco = float(t.get("Preco", 0.0) or 0.0)
+        coach_html = (
+            f'<div style="display:flex;justify-content:center;margin-top:8px;position:relative;z-index:2;">'
+            f'<span style="background:rgba(15,23,42,0.9);border:1px solid #475569;border-radius:10px;'
+            f'padding:6px 14px;font-size:0.78rem;color:#e2e8f0;">'
+            f'👔 <b>Técnico:</b> {t_nome} ({t_clube}) • C$ {t_preco:.2f} • ⚡ {t_xp:.2f} xP'
+            f'</span></div>'
+        )
+
+    bench_html = ""
+    if reservas:
+        bench_nodes = []
+        for pos in ["Goleiro", "Lateral", "Zagueiro", "Meia", "Atacante"]:
+            if pos in reservas and hasattr(reservas[pos], "get"):
+                bench_nodes.append(_build_node_html(reservas[pos], is_super=(pos == super_sub_pos)))
+        if bench_nodes:
+            bench_html = (
+                '<div class="pitch-bench-strip">'
+                '<div style="font-size:0.78rem;font-weight:800;color:#94a3b8;text-transform:uppercase;'
+                'margin-bottom:8px;text-align:center;">🔄 Banco de Reservas</div>'
+                f'<div class="pitch-row" style="margin:0;">{"".join(bench_nodes)}</div>'
+                '</div>'
+            )
+
+    st.html(
+        f'<div class="pitch-wrapper">'
+        f'<div class="pitch-penalty-top"></div>'
+        f'<div class="pitch-midline"></div>'
+        f'<div class="pitch-center-circle"></div>'
+        f'<div class="pitch-penalty-bottom"></div>'
+        f'{"".join(rows_html)}'
+        f'{coach_html}'
+        f'</div>'
+        f'{bench_html}'
+    )
+
+
+def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False):
+    """Renderiza um card visual de acompanhamento ao vivo com sanitização anti-XSS."""
+    nome = esc(p.get("Nome", "Sem Nome"))
+    pos_abrev = esc(str(p.get("Posicao", ""))[:3].upper())
+    clube = esc(p.get("Clube", ""))
+    foto = safe_url(p.get("Foto", ""), fallback=DEFAULT_SILHOUETTE)
+    escudo = safe_url(p.get("Escudo", ""))
+
+    has_played = pinfo is not None
     card_class = "live-card"
     if has_played:
         card_class += " live-card-playing"
@@ -192,23 +339,27 @@ def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False)
     elif is_super_sub:
         card_class += " live-card-super-sub"
 
-    captain_html = '<div class="badge-captain">👑 CAPITÃO (1.5x)</div>' if is_captain else ''
-    super_sub_html = '<div class="badge-captain" style="background:#10b981;color:#fff;font-size:0.8rem;padding:2px 6px;border-radius:6px;box-shadow:0 0 8px rgba(16,185,129,0.5);" title="Reserva de Luxo">⭐</div>' if is_super_sub else ''
+    captain_html = '<div class="badge-captain">👑 CAPITÃO (1.5x)</div>' if is_captain else ""
+    super_sub_html = (
+        '<div class="badge-captain" style="background:#10b981;color:#fff;font-size:0.72rem;'
+        'padding:2px 6px;border-radius:6px;box-shadow:0 0 8px rgba(16,185,129,0.5);" '
+        'title="Reserva de Luxo">⭐ LUXO</div>'
+        if is_super_sub
+        else ""
+    )
     badge_html = super_sub_html if is_super_sub else captain_html
-    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ''
+    escudo_html = f'<img src="{escudo}" class="club-crest"/>' if escudo else ""
 
-    # Cálculo da Pontuação Esperada (xP) e Mínimo para Valorizar
-    xp_expected = p.get('Media_Ajustada', 0.0) * (1.5 if is_captain else 1.0)
-    preco_atleta = float(p.get('Preco', 10.0))
-    min_val = float(p.get('Min_Val', preco_atleta * 0.37))
+    xp_expected = float(p.get("Media_Ajustada", 0.0) or 0.0) * (1.5 if is_captain else 1.0)
+    preco_atleta = float(p.get("Preco", 10.0) or 10.0)
+    min_val = float(p.get("Min_Val", preco_atleta * 0.37) or preco_atleta * 0.37)
 
     if has_played:
-        pts_bruto = float(pinfo.get('pontuacao', 0.0))
+        pts_bruto = float(pinfo.get("pontuacao", 0.0) or 0.0)
         pts_calc = pts_bruto * 1.5 if is_captain else pts_bruto
         pts_color = "#34d399" if pts_calc >= 0 else "#f87171"
-        sub_txt = f'<div style="font-size:0.65rem;color:#f59e0b;">(Base: {pts_bruto:.2f} pts)</div>' if is_captain else ''
+        sub_txt = f'<div style="font-size:0.65rem;color:#f59e0b;">(Base: {pts_bruto:.2f} pts)</div>' if is_captain else ""
 
-        # Comparativo: Desempenho Real vs. xP Projetado
         diff = pts_calc - xp_expected
         if diff > 0.5:
             perf_html = f'<div style="font-size:0.65rem;font-weight:800;color:#34d399;margin-top:2px;">🔥 +{diff:.2f} vs xP ({xp_expected:.1f})</div>'
@@ -217,7 +368,6 @@ def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False)
         else:
             perf_html = f'<div style="font-size:0.65rem;font-weight:800;color:#fbbf24;margin-top:2px;">🎯 Na meta xP ({xp_expected:.1f})</div>'
 
-        # Indicador de Valorização ao Vivo (Compacto)
         diff_val = pts_bruto - min_val
         if diff_val >= 0:
             val_html = f'<div style="font-size:0.65rem;font-weight:800;color:#34d399;margin-top:2px;background:rgba(52,211,153,0.12);padding:2px 4px;border-radius:4px;border:1px solid rgba(52,211,153,0.3);">📈 +{diff_val:.2f} (Mín {min_val:.1f})</div>'
@@ -233,8 +383,7 @@ def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False)
             f'</div>'
         )
 
-        # Scouts Chips
-        scouts_raw = pinfo.get('scout') or {}
+        scouts_raw = pinfo.get("scout") or {}
         scout_chips = []
         if isinstance(scouts_raw, dict):
             scout_specs = [
@@ -260,7 +409,7 @@ def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False)
             for key, css_cls, icon, label, show_count in scout_specs:
                 val = scouts_raw.get(key)
                 if val:
-                    text = f"{icon} {val}{label}" if show_count else f"{icon} {label}"
+                    text = f"{icon} {esc(val)}{label}" if show_count else f"{icon} {label}"
                     scout_chips.append(f'<span class="scout-chip {css_cls}">{text}</span>')
 
         chips_html = "".join(scout_chips) if scout_chips else '<span style="font-size:0.70rem;color:#94a3b8;">Em campo</span>'
@@ -276,14 +425,12 @@ def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False)
         )
         chips_html = '<span style="font-size:0.70rem;color:#64748b;">Jogo a iniciar</span>'
 
-
-
     html = (
         f'<div class="{card_class}">'
         f'{badge_html}'
-        f'<div class="badge-pos">{pos[:3].upper()}</div>'
+        f'<div class="badge-pos">{pos_abrev}</div>'
         f'<div class="card-top">'
-        f'<img src="{foto}" class="player-photo" onerror="this.src=\'https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png\';"/>'
+        f'<img src="{foto}" class="player-photo" onerror="this.src=\'{DEFAULT_SILHOUETTE}\';"/>'
         f'<div class="player-name" title="{nome}">{nome}</div>'
         f'<div class="player-club">{escudo_html}<span>{clube}</span></div>'
         f'</div>'
@@ -294,46 +441,72 @@ def render_live_player_card(p, pinfo=None, is_captain=False, is_super_sub=False)
     st.html(html)
 
 
-def handle_globo_escalacao_result(success, resp_globo, rodada_num, selected_df, capitao_row, reservas, super_sub_pos="Atacante"):
+def handle_globo_escalacao_result(
+    success,
+    resp_globo,
+    rodada_num,
+    selected_df,
+    capitao_row,
+    reservas,
+    super_sub_pos="Atacante",
+    formation="4-3-3",
+):
+    """Trata resposta do envio de escalação para a Globo sem bloqueio com time.sleep."""
     if success:
         st.balloons()
-        st.success("🎉 **SUCESSO ABSOLUTO!** O time foi escalado diretamente na sua conta oficial do Cartola FC!")
-        save_official_team(
+        st.toast("🎉 Time escalado diretamente na sua conta do Cartola FC!", icon="⚽")
+        saved_meta = save_official_team(
             rodada=rodada_num,
             starters_df=selected_df,
-            captain_id=int(capitao_row['ID']),
+            captain_id=int(capitao_row["ID"]),
             reserves_dict=reservas,
-            super_sub_pos=super_sub_pos
+            super_sub_pos=super_sub_pos,
+            formation=formation,
         )
-        time.sleep(3.5)
+        for key in ("custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"):
+            st.session_state.pop(key, None)
+        st.session_state["last_action_notice"] = (
+            "success",
+            "🎉 Time escalado na Globo e salvo como Oficial!"
+            if saved_meta.get("_saved_cloud")
+            else "🎉 Time escalado na Globo! Snapshot salvo localmente (Google Sheets em modo leitura).",
+        )
         st.rerun()
     else:
         if "Expired" in str(resp_globo) or "não autorizado" in str(resp_globo) or "401" in str(resp_globo):
             st.error("❌ **Token da Globo Expirado:** A Globo invalida os tokens de autenticação a cada 60 minutos.")
-            st.info("💡 **Como renovar em 10 segundos:**\n1. No navegador, acesse o Cartola e aperte **F12** -> aba **Rede**\n2. Copie o valor do cabeçalho **`Authorization`** (`Bearer eyJ...`)\n3. Cole no menu lateral em **'🔑 Renovar Token Globo'** e clique em **Atualizar Token**!")
+            st.info(
+                "💡 **Como renovar em 10 segundos:**\n"
+                "1. No navegador, acesse o Cartola e aperte **F12** -> aba **Rede**\n"
+                "2. Copie o valor do cabeçalho **`Authorization`** (`Bearer eyJ...`)\n"
+                "3. Cole no menu lateral em **'🔑 Renovar Token Globo'** e clique em **Atualizar Token**!"
+            )
         elif "cofre" in str(resp_globo).lower():
-            team_cost = selected_df['Preco'].sum() if ('Preco' in selected_df.columns) else 0.0
+            team_cost = selected_df["Preco"].sum() if ("Preco" in selected_df.columns) else 0.0
             st.error("💰 **Saldo Insuficiente no Cartola (Cofre):**")
             st.warning(
                 f"O Cartola FC recusou a escalação porque o custo total do time (**C$ {team_cost:.2f}**) ultrapassa o saldo de cartoletas disponível no seu cofre na conta oficial da Globo.\n\n"
                 "👉 **Como resolver em 2 passos rápidos:**\n"
-                "1. No menu lateral, acerte o campo **💰 Orçamento / Cofre (C$)** com o valor exato (ou um pouco abaixo) do seu patrimônio/saldo real no Cartola.\n"
-                "2. Clique em **🚀 OTIMIZAR NOVO TIME** (ou substitua atletas caros) e tente clicar em **🚀 Escalar na Globo** novamente!"
+                "1. No menu lateral, acerte o campo **💰 Orçamento / Cofre (C$)** com o valor exato do seu saldo na Globo.\n"
+                "2. Clique em **🚀 OTIMIZAR NOVO TIME** e tente escalar novamente."
             )
         else:
             st.error(f"❌ Erro ao enviar para o Cartola: {resp_globo}")
 
 
 def render_login_screen():
-    st.html('''
-    <div style="max-width: 600px; margin: 30px auto 10px auto; padding: 32px 28px; background: linear-gradient(145deg, rgba(15,23,42,0.95), rgba(30,41,59,0.95)); border: 1px solid rgba(56,189,248,0.3); border-radius: 20px; box-shadow: 0 20px 40px rgba(0,0,0,0.6); text-align: center;">
-        <div style="font-size: 3.5rem; margin-bottom: 8px;">🛡️⚽</div>
-        <h1 style="font-size: 1.8rem; font-weight: 800; color: #f8fafc; margin: 0; background: linear-gradient(90deg, #38bdf8, #818cf8); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">M1TOS EC • Cartola Pro</h1>
-        <p style="color: #94a3b8; font-size: 0.95rem; margin-top: 6px; margin-bottom: 20px;">Conecte seu token de autenticação oficial para escalação automática em 1 clique e gestão tática inteligente.</p>
-    </div>
-    ''')
+    """Tela de conexão do Token Bearer do Cartola FC."""
+    st.html(
+        """
+        <div style="max-width: 600px; margin: 20px auto 10px auto; padding: 28px 24px; background: linear-gradient(145deg, rgba(15,23,42,0.95), rgba(30,41,59,0.95)); border: 1px solid rgba(56,189,248,0.3); border-radius: 20px; box-shadow: 0 20px 40px rgba(0,0,0,0.6); text-align: center;">
+            <div style="font-size: 3.2rem; margin-bottom: 8px;">🛡️⚽</div>
+            <h1 style="font-size: 1.75rem; font-weight: 800; color: #f8fafc; margin: 0; background: linear-gradient(90deg, #38bdf8, #818cf8); -webkit-background-clip: text; -webkit-text-fill-color: transparent;">M1TOS EC • Conexão Globo</h1>
+            <p style="color: #94a3b8; font-size: 0.92rem; margin-top: 6px; margin-bottom: 14px;">Conecte seu Bearer Token oficial para escalação em 1 clique e sincronização em tempo real.</p>
+        </div>
+        """
+    )
 
-    col_l, col_center, col_r = st.columns([1, 2.4, 1])
+    _, col_center, _ = st.columns([1, 2.4, 1])
     with col_center:
         with st.container():
             st.markdown("### 🔑 Conexão via Token do Cartola FC")
@@ -343,20 +516,19 @@ def render_login_screen():
                 placeholder="Exemplo: Bearer eyJhbGciOiJSUzI1NiIs...",
                 height=110,
                 key="gateway_token_input",
-                help="Cole o token Bearer ou JWT oficial da sua conta do Cartola FC."
+                help="Cole o token Bearer ou JWT oficial da sua conta do Cartola FC.",
             )
             remember_session = st.checkbox(
-                "💾 Salvar sessão de forma persistente (Google Sheets)",
+                "💾 Salvar sessão criptografada (Google Sheets)",
                 value=True,
-                help="Mantém você conectado automaticamente nas próximas visitas sem precisar colar o token de novo."
+                help="Armazena o token criptografado com Fernet quando o Google Sheets tiver escrita habilitada.",
             )
 
             if st.button("🚀 CONECTAR MEU TIME", type="primary", use_container_width=True, key="gateway_btn_do_token"):
-                clean_tok = token_input.strip()
-                if not clean_tok:
+                auth_header, raw_tok = clean_bearer_token(token_input)
+                if not auth_header:
                     st.warning("⚠️ Cole o seu Bearer Token no campo acima para continuar.")
                 else:
-                    auth_header = clean_tok if clean_tok.startswith("Bearer ") else f"Bearer {clean_tok}"
                     with st.spinner("Validando token com a API do Cartola FC..."):
                         valid, team_info = AuthManager.validate_token(auth_header)
                         if valid:
@@ -365,43 +537,42 @@ def render_login_screen():
                             sess = {
                                 "email": "usuario@cartola.pro",
                                 "token": auth_header,
-                                "glbid": auth_header.replace("Bearer ", ""),
+                                "glbid": raw_tok,
                                 "authenticated_at": datetime.now().isoformat(),
                                 "team_name": team_name,
                                 "nome_cartola": team_info.get("nome_cartola", "") if team_info else "",
                                 "patrimonio": patrimonio,
                                 "foto_perfil": team_info.get("foto_perfil", "") if team_info else "",
-                                "url_escudo_svg": team_info.get("url_escudo_svg", "") if team_info else ""
+                                "url_escudo_svg": team_info.get("url_escudo_svg", "") if team_info else "",
                             }
-                            AuthManager.save_session(sess, save_to_cloud=remember_session)
+                            _, saved_cloud, cloud_err = AuthManager.save_session(sess, save_to_cloud=remember_session)
                             st.session_state["cartola_session"] = sess
                             st.session_state["cartola_token"] = auth_header
                             st.session_state["guest_mode"] = False
                             st.session_state["logged_out"] = False
-                            st.balloons()
-                            st.success(f"🎉 **Time Conectado com Sucesso!** Bem-vindo, **{team_name}** (C$ {patrimonio:.2f})!")
-                            time.sleep(1.2)
+                            st.toast(f"🎉 Conectado ao time {team_name}!", icon="✅")
+                            if remember_session and not saved_cloud and cloud_err == "readonly":
+                                st.toast("Token mantido na sessão atual (Google Sheets em modo leitura).", icon="ℹ️")
                             st.rerun()
                         else:
-                            st.error("❌ Token inválido ou expirado. Verifique se copiou o token completo que começa com 'Bearer eyJ...' ou 'eyJ...'")
+                            st.error(
+                                "❌ Token inválido ou expirado. Verifique se copiou o token completo que começa com 'Bearer eyJ...' ou 'eyJ...'"
+                            )
 
-            # Tutorial Passo a Passo Detalhado
-            with st.expander("📖 Tutorial Rápido: Como pegar o seu Token em 20 segundos", expanded=True):
-                st.markdown("""
+            with st.expander("📖 Tutorial Rápido: Como pegar o seu Token em 20 segundos", expanded=False):
+                st.markdown(
+                    """
                 1. No seu computador, abra o site do Cartola: **[ge.globo.com/cartola](https://ge.globo.com/cartola/)**
                 2. Verifique se o seu time já está aberto e logado na tela.
-                3. Pressione a tecla **`F12`** no teclado *(ou clique com o botão direito e escolha "Inspecionar")*.
-                4. Clique na aba **Rede** *(ou **Network**)* na janela que abrir.
-                5. No campo de filtro (lupa), digite: **`time`**
-                6. Pressione **`F5`** para atualizar a página.
-                7. Clique na requisição chamada **`info`** ou **`time`** que aparecer na lista.
-                8. Na aba **Headers** *(ou Cabeçalhos)* à direita, role até **Request Headers** *(Cabeçalhos da Solicitação)*.
-                9. Copie o valor inteiro da linha **`Authorization:`** *(começa com `Bearer ey...`)* e cole aqui acima!
-                """)
+                3. Pressione **`F12`** -> aba **Rede / Network**.
+                4. Filtre por **`time`** e pressione **`F5`**.
+                5. Clique em **`info`** ou **`time`** -> **Request Headers**.
+                6. Copie todo o valor de **`Authorization:`** (`Bearer ey...`) e cole acima!
+                """
+                )
 
             st.markdown("---")
-            if st.button("👀 Continuar como Visitante (Modo Apenas Consulta)", use_container_width=True, key="gateway_btn_guest"):
+            if st.button("👀 Continuar sem Token (Modo Simulador / Público)", use_container_width=True, key="gateway_btn_guest"):
                 st.session_state["guest_mode"] = True
                 st.session_state["logged_out"] = False
                 st.rerun()
-

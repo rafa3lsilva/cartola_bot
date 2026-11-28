@@ -18,6 +18,7 @@ dependencies = [
     "streamlit",
     "st-gsheets-connection",
     "gspread",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]

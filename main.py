@@ -13,51 +13,76 @@ from cartola_bot.utils.config_loader import load_config
 def main():
     console = Console()
 
-    # Carregar Configuração
     try:
         config = load_config()
     except Exception as e:
         console.print(f"[bold red]Erro ao carregar configuração:[/bold red] {e}")
         sys.exit(1)
 
-    defaults = config.get('defaults', {})
-    available_formations = list(config.get('formations', {}).keys())
+    defaults = config.get("defaults", {})
+    available_formations = list(config.get("formations", {}).keys())
 
-    # Argumentos CLI
     parser = argparse.ArgumentParser(description="Cartola FC Optimizer - Maximizador de Pontos")
-    parser.add_argument("-b", "--budget", type=float, default=None,
-                        help=f"Orçamento total em cartoletas (padrão: {defaults.get('budget', 146.07)})")
-    parser.add_argument("-f", "--formation", type=str, default=None,
-                        choices=available_formations + ["auto"],
-                        help=f"Formação tática específica ou 'auto' para encontrar a melhor (padrão: {defaults.get('formation', 'auto')})")
-    parser.add_argument("--max-per-club", type=int, default=defaults.get('max_players_per_club', 5),
-                        help=f"Máximo de atletas do mesmo clube no time (padrão: {defaults.get('max_players_per_club', 5)})")
-    parser.add_argument("--no-cache", action="store_false", dest="use_cache",
-                        help="Desativar uso de cache para dados da API")
+    parser.add_argument(
+        "-b",
+        "--budget",
+        type=float,
+        default=None,
+        help=f"Orçamento total em cartoletas (padrão: {defaults.get('budget', 146.07)})",
+    )
+    parser.add_argument(
+        "-f",
+        "--formation",
+        type=str,
+        default=None,
+        choices=available_formations + ["auto"],
+        help=f"Formação tática específica ou 'auto' para encontrar a melhor (padrão: {defaults.get('formation', 'auto')})",
+    )
+    parser.add_argument(
+        "-s",
+        "--strategy",
+        type=str,
+        default="mitada",
+        choices=["mitada", "equilibrado", "valorizacao"],
+        help="Perfil estratégico do otimizador: mitada, equilibrado ou valorizacao (padrão: mitada)",
+    )
+    parser.add_argument(
+        "--max-per-club",
+        type=int,
+        default=defaults.get("max_players_per_club", 5),
+        help=f"Máximo de atletas do mesmo clube no time (padrão: {defaults.get('max_players_per_club', 5)})",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_false",
+        dest="use_cache",
+        help="Desativar uso de cache para dados da API",
+    )
     args = parser.parse_args()
 
-    # Se não foram passados argumentos via terminal, faz perguntas interativas super legíveis
     from rich.prompt import FloatPrompt, Prompt
 
     if args.budget is None:
-        default_b = float(defaults.get('budget', 146.07))
+        default_b = float(defaults.get("budget", 146.07))
         console.print("\n[bold cyan]💰 SALDO DA CARTEIRA:[/bold cyan] Quanto você tem em cartoletas?")
         args.budget = FloatPrompt.ask(
             f" [green]Digite o valor (pressione Enter para {default_b:.2f})[/green]",
-            default=default_b
+            default=default_b,
         )
 
     if args.formation is None:
-        default_f = defaults.get('formation', 'auto')
-        console.print("\n[bold cyan]📋 FORMAÇÃO TÁTICA:[/bold cyan] 'auto' (escolhe a melhor) ou 4-3-3, 3-4-3, 4-4-2, 3-5-2, 5-3-2")
+        default_f = defaults.get("formation", "auto")
+        console.print(
+            "\n[bold cyan]📋 FORMAÇÃO TÁTICA:[/bold cyan] 'auto' (escolhe a melhor) ou "
+            + ", ".join(available_formations)
+        )
         args.formation = Prompt.ask(
             f" [green]Escolha a formação (pressione Enter para '{default_f}')[/green]",
             choices=available_formations + ["auto"],
-            default=default_f
+            default=default_f,
         )
         console.print()
 
-    # Inicializar Componentes
     api = CartolaAPI(config)
     scorer = Scorer(config)
     optimizer = TeamOptimizer(config)
@@ -78,30 +103,52 @@ def main():
         all_formations_summary = None
 
         if args.formation == "auto":
-            console.print(f"Buscando a [bold green]formação tática ideal[/bold green] para o orçamento de [bold]C$ {args.budget:.2f}[/bold]...")
+            console.print(
+                f"Buscando a [bold green]formação tática ideal[/bold green] ({args.strategy}) "
+                f"para o orçamento de [bold]C$ {args.budget:.2f}[/bold]..."
+            )
             chosen_formation, selected_df, best_score, all_formations_summary = optimizer.optimize_best_formation(
-                df, budget=args.budget, max_players_per_club=args.max_per_club
+                df,
+                budget=args.budget,
+                max_players_per_club=args.max_per_club,
+                strategy_mode=args.strategy,
             )
         else:
             chosen_formation = args.formation
-            console.print(f"Calculando o melhor time para [bold]C$ {args.budget:.2f}[/bold] (Formação fixa: {chosen_formation})...")
+            console.print(
+                f"Calculando o melhor time ({args.strategy}) para [bold]C$ {args.budget:.2f}[/bold] "
+                f"(Formação fixa: {chosen_formation})..."
+            )
             selected_df = optimizer.optimize(
-                df, budget=args.budget, formation_name=chosen_formation, max_players_per_club=args.max_per_club
+                df,
+                budget=args.budget,
+                formation_name=chosen_formation,
+                max_players_per_club=args.max_per_club,
+                strategy_mode=args.strategy,
             )
 
         if selected_df is not None and not selected_df.empty:
-            reservas = optimizer.get_reservas(df, selected_df)
+            cap_id = None
+            if "Is_Capitao" in selected_df.columns and selected_df["Is_Capitao"].any():
+                cap_id = selected_df[selected_df["Is_Capitao"]].iloc[0]["ID"]
+            reservas = optimizer.get_reservas(df, selected_df, captain_id=cap_id)
+            super_sub_pos = optimizer.select_best_super_sub(reservas, selected_df, captain_id=cap_id)
 
-            # Exibir no Console
             exporter.print_to_console(
-                selected_df, reservas, args.budget,
+                selected_df,
+                reservas,
+                args.budget,
                 formation=chosen_formation,
-                all_formations_summary=all_formations_summary
+                all_formations_summary=all_formations_summary,
+                super_sub_pos=super_sub_pos,
             )
 
-            # Exportar Arquivos
             csv_path, img_path = exporter.export_files(
-                selected_df, reservas, args.budget, formation=chosen_formation
+                selected_df,
+                reservas,
+                args.budget,
+                formation=chosen_formation,
+                super_sub_pos=super_sub_pos,
             )
 
             console.print("\n[bold green]✅ Escalação otimizada com sucesso![/bold green]")
@@ -114,8 +161,9 @@ def main():
     except Exception as e:
         console.print(f"[bold red]Ocorreu um erro inesperado:[/bold red] {e}")
         import traceback
+
         console.print(traceback.format_exc())
+
 
 if __name__ == "__main__":
     main()
-

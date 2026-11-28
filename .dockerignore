@@ -6,6 +6,11 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .session_cache.json
+.streamlit/
+.env
+.env.*
+*.pem
+*.key
 data/snapshots/
 exports/
 cache/

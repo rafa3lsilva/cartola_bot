@@ -1,6 +1,10 @@
 # Configurações do Cartola Bot
 # ----------------------------
 
+team_profile:
+  default_team_name: "M1TOS EC"
+  public_team_id: 142227
+
 api:
   mercado_url: "https://api.cartola.globo.com/atletas/mercado"
   partidas_url: "https://api.cartola.globo.com/partidas"
@@ -8,26 +12,39 @@ api:
 
 scoring:
   weights:
-    # Fatores ofensivos / gerais
-    home_attack_multiplier: 1.15   # Multiplicador para atletas mandantes
-    away_attack_multiplier: 0.85   # Multiplicador para atletas visitantes
-    
+    # Fatores ofensivos / defensivos de mando
+    home_attack_multiplier: 1.15   # Multiplicador ofensivo para atletas mandantes
+    away_attack_multiplier: 0.85   # Multiplicador ofensivo para atletas visitantes
+    home_defense_multiplier: 1.05  # Multiplicador defensivo suave (SG tratado separadamente)
+    away_defense_multiplier: 0.95  # Multiplicador defensivo suave para visitantes
+
     # Modelo de probabilidade de Saldo de Gol (SG) para linha de defesa
     sg_base_prob: 0.30             # Probabilidade base de Clean Sheet no Brasileirão
     sg_home_bonus: 0.15            # Bônus para mandante na chance de SG
     sg_away_penalty: 0.10          # Penalidade para visitante na chance de SG
-    
+
     # Impacto da classificação do adversário (Pos 1 a 20)
     opp_strength_weight: 0.015     # Ajuste percentual por posição relativa
-    
+
     # Parâmetros Estratégicos para Meta de 100 Pontos (Upside Maximization)
     nonlinear_opp_boost: true      # Curva de fragilidade não-linear para adversários fracos/Z4
-    z4_attack_boost: 0.22         # Boost adicional para meias/atacantes mandantes contra Z4
-    upside_lambda_atk: 0.25       # Peso do teto na função objetivo para Meias e Atacantes
-    upside_lambda_def: 0.12       # Peso do teto na função objetivo para Laterais e Zagueiros
-    captain_upside_weight: 0.50   # Ponderação do teto na escolha do capitão
-    derby_sg_penalty: 0.12        # Penalização na chance de SG em clássicos estaduais (alta volatilidade)
-    top_scorer_weight: 0.35       # Bonificação na escolha de capitão para artilheiros de alto volume
+    z4_attack_boost: 0.22          # Boost adicional para meias/atacantes mandantes contra Z4
+    upside_lambda_atk: 0.25        # Peso do teto na função objetivo para Meias e Atacantes
+    upside_lambda_def: 0.12        # Peso do teto na função objetivo para Laterais e Zagueiros
+    captain_upside_weight: 0.50    # Ponderação do teto na escolha do capitão
+    derby_sg_penalty: 0.12         # Penalização na chance de SG em clássicos estaduais (alta volatilidade)
+    top_scorer_weight: 0.35        # Bonificação na escolha de capitão para artilheiros de alto volume
+
+strategies:
+  mitada:
+    label: "🔥 Mitada / Teto (Upside)"
+    description: "Prioriza jogadores com alto teto explosivo e artilharia para buscar pontuações de 100+ pts."
+  equilibrado:
+    label: "⚖️ Regularidade (xP Puro)"
+    description: "Maximiza estritamente a pontuação esperada (xP) com menor variância e piso alto."
+  valorizacao:
+    label: "💰 Valorização (Cartoletas)"
+    description: "Combina bom xP com alta margem acima do Mínimo para Valorizar visando ganho de patrimônio."
 
 formations:
   "4-3-3":
@@ -89,4 +106,3 @@ defaults:
   avoid_attack_vs_defense_conflict: true # Evita escalar ataque/meia contra a defesa do mesmo confronto (protege SG)
   min_games: 2
   min_games_threshold: 3 # Só filtra min_games se o máximo de jogos no DF for maior que isso
-

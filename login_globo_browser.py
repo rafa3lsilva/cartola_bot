@@ -18,6 +18,7 @@ if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
 from cartola_bot.auth_manager import SESSION_FILE, AuthManager  # noqa: E402
+from cartola_bot.security import clean_bearer_token  # noqa: E402
 
 
 def find_system_chrome():
@@ -25,33 +26,34 @@ def find_system_chrome():
         "/usr/bin/google-chrome",
         "/usr/bin/google-chrome-stable",
         "/usr/bin/chromium-browser",
-        "/usr/bin/chromium"
+        "/usr/bin/chromium",
     ]
     for c in candidates:
         if os.path.exists(c):
             return c
     return None
 
+
 def login_with_browser():
     from playwright.sync_api import sync_playwright
 
     chrome_path = find_system_chrome()
 
-    print("\n" + "="*65)
+    print("\n" + "=" * 65)
     print("⚽ M1TOS EC • LOGIN OFICIAL DO CARTOLA FC NO NAVEGADOR")
-    print("="*65)
+    print("=" * 65)
     print("🚀 Abrindo o Cartola FC no navegador...")
     print("👉 Se não estiver logado, clique em 'Entrar' e faça login normalmente.")
     print("⏳ O script interceptará o Token Bearer oficial assim que seu time carregar!")
-    print("="*65 + "\n")
+    print("=" * 65 + "\n")
 
     captured_token = None
-    user_email = "rafaelpjmp@gmail.com"
+    user_email = os.environ.get("CARTOLA_USER_EMAIL", "").strip()
 
     with sync_playwright() as p:
         launch_args = {
             "headless": False,
-            "args": ["--start-maximized", "--disable-blink-features=AutomationControlled"]
+            "args": ["--start-maximized", "--disable-blink-features=AutomationControlled"],
         }
         if chrome_path:
             launch_args["executable_path"] = chrome_path
@@ -59,22 +61,25 @@ def login_with_browser():
         browser = p.chromium.launch(**launch_args)
         context = browser.new_context(
             no_viewport=True,
-            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            user_agent=(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
         )
         page = context.new_page()
 
         def on_request(request):
             nonlocal captured_token
             h = request.headers
-            for k in ['authorization', 'x-glb-token']:
-                val = h.get(k, '')
-                if val and 'Bearer ey' in val:
+            for k in ["authorization", "x-glb-token"]:
+                val = h.get(k, "")
+                if val and "Bearer ey" in val:
                     # Token JWT oficial da API do Cartola
-                    if len(val) > 120 and 'api.cartola' in request.url or 'cartolafc' in request.url:
+                    if len(val) > 120 and ("api.cartola" in request.url or "cartolafc" in request.url):
                         captured_token = val
                         print("🎯 TOKEN DO CARTOLA FC CAPTURADO!")
 
-        page.on('request', on_request)
+        page.on("request", on_request)
 
         # Abre diretamente o Cartola FC
         page.goto("https://ge.globo.com/cartola/")
@@ -93,12 +98,13 @@ def login_with_browser():
             browser.close()
             return False
 
-        clean_token = captured_token if captured_token.startswith("Bearer ") else f"Bearer {captured_token}"
+        clean_token, raw_token = clean_bearer_token(captured_token)
         print("\n🎉 SUCESSO! Token oficial do Cartola autenticado!")
-        print(f"🔑 Token: {clean_token[:35]}...{clean_token[-15:]}")
 
         print("📡 Validando credencial com os servidores do Cartola FC...")
         valid, team_info = AuthManager.validate_token(clean_token)
+        if not valid:
+            print("⚠️ Aviso: não foi possível validar imediatamente com /auth/time/info.")
 
         team_name = team_info.get("nome", "M1TOS EC") if team_info else "M1TOS EC"
         patrimonio = float(team_info.get("patrimonio", 136.94)) if team_info else 136.94
@@ -106,28 +112,33 @@ def login_with_browser():
         session_data = {
             "email": user_email,
             "token": clean_token,
-            "glbid": clean_token.replace("Bearer ", ""),
+            "glbid": raw_token,
             "authenticated_at": datetime.now().isoformat(),
             "team_name": team_name,
             "nome_cartola": team_info.get("nome_cartola", "") if team_info else "",
             "patrimonio": patrimonio,
             "foto_perfil": team_info.get("foto_perfil", "") if team_info else "",
-            "url_escudo_svg": team_info.get("url_escudo_svg", "") if team_info else ""
+            "url_escudo_svg": team_info.get("url_escudo_svg", "") if team_info else "",
         }
 
-        # Salvar na sessão local e na nuvem
-        AuthManager.save_session(session_data, save_to_cloud=True)
+        # Salvar na sessão local e na nuvem (se chave de criptografia configurada)
+        saved_local, saved_cloud, cloud_err = AuthManager.save_session(session_data, save_to_cloud=True)
 
-        print("\n" + "="*65)
+        print("\n" + "=" * 65)
         print(f"✅ Time Autenticado: {team_name}")
         print(f"💰 Patrimônio Sincronizado: C$ {patrimonio:.2f}")
-        print(f"💾 Sessão salva com sucesso em {SESSION_FILE} e no Google Sheets!")
-        print("="*65)
+        print(f"💾 Sessão local salva em {SESSION_FILE} (saved_local={saved_local})")
+        if saved_cloud:
+            print("☁️ Sessão sincronizada de forma criptografada no Google Sheets!")
+        elif cloud_err:
+            print(f"ℹ️ Nuvem não sincronizada ({cloud_err}).")
+        print("=" * 65)
         print("👉 Pronto! Atualize a página do Streamlit que ele entrará logado automaticamente!\n")
 
         time.sleep(2.0)
         browser.close()
         return True
+
 
 if __name__ == "__main__":
     success = login_with_browser()

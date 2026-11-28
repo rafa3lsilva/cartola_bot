@@ -1,6 +1,7 @@
+import hashlib
 import json
+import logging
 import os
-import time
 from datetime import datetime
 
 import pandas as pd
@@ -8,46 +9,33 @@ import streamlit as st
 
 from cartola_bot.api import CartolaAPI
 from cartola_bot.auth_manager import AuthManager
+from cartola_bot.backtesting import save_round_snapshot
+from cartola_bot.gsheets_manager import (
+    HISTORICO_DIR,
+    OFFICIAL_FILE,
+    get_saved_rounds,
+    has_gsheets_write_permission,
+    is_gsheets_configured,
+    save_official_team,
+)
+from cartola_bot.lineup_service import (
+    fetch_team_for_round,
+    infer_formation,
+    validate_lineup_rules,
+)
+from cartola_bot.notifier import check_lineup_risks, minutes_until_close
 from cartola_bot.scoring import Scorer
+from cartola_bot.security import (
+    clean_bearer_token,
+    esc,
+    require_app_auth,
+    safe_url,
+    validate_backup_payload,
+)
 from cartola_bot.solver import TeamOptimizer
 from cartola_bot.utils.config_loader import load_config
-
-try:
-    from cartola_bot.gsheets_manager import (
-        HISTORICO_DIR,
-        OFFICIAL_FILE,
-        get_saved_rounds,
-        has_gsheets_write_permission,
-        is_gsheets_configured,
-        load_official_team,
-        save_official_team,
-    )
-except ImportError:
-    from cartola_bot.gsheets_manager import (
-        HISTORICO_DIR,
-        OFFICIAL_FILE,
-        get_saved_rounds,
-        is_gsheets_configured,
-        load_official_team,
-        save_official_team,
-    )
-    def has_gsheets_write_permission():
-        return False
-
-
-from cartola_bot.backtesting import save_round_snapshot
-from cartola_bot.lineup_service import validate_lineup_rules
-from cartola_bot.notifier import (
-    check_lineup_risks,
-    minutes_until_close,
-)
-from ui.components import (
-    handle_globo_escalacao_result,
-    render_login_screen,
-)
-from ui.components import (
-    sync_team_from_globo_ui as sync_team_from_globo,
-)
+from ui.components import handle_globo_escalacao_result, render_login_screen
+from ui.components import sync_team_from_globo_ui as sync_team_from_globo
 from ui.styles import inject_custom_css
 from ui.tabs.backtest import render_backtest_tab
 from ui.tabs.cards import render_cards_tab
@@ -55,46 +43,148 @@ from ui.tabs.comparison import render_comparison_tab
 from ui.tabs.consult import render_consult_tab
 from ui.tabs.live import render_live_tab
 from ui.tabs.market import render_market_tab
-from ui.tabs.table import render_table_tab
 
-# Configuração da página para máxima responsividade
+logger = logging.getLogger(__name__)
+
 st.set_page_config(
     page_title="Cartola FC Optimizer Pro",
     page_icon="⚽",
     layout="wide",
-    initial_sidebar_state="auto"
+    initial_sidebar_state="auto",
 )
-
 
 inject_custom_css()
 
-@st.cache_data(ttl=600)
-def load_app_data(use_cache=True):
-    """Carrega dados da API e inicializa os módulos."""
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_app_data_cached():
+    """Carrega dados da API (mercado, partidas e status) com cache de 5 min."""
     config = load_config()
     api = CartolaAPI(config)
-    mercado_data = api.get_mercado(use_cache=use_cache)
-    partidas_data = api.get_partidas(use_cache=use_cache)
+    mercado_data = api.get_mercado(use_cache=True)
+    partidas_data = api.get_partidas(use_cache=True)
+    mercado_status = api.get_mercado_status()
+    live_round = mercado_status.get("rodada_atual") or partidas_data.get("rodada")
     save_round_snapshot(
-        rodada=partidas_data.get("rodada"),
+        rodada=live_round,
         mercado_data=mercado_data,
         partidas_data=partidas_data,
     )
-    return config, mercado_data, partidas_data
+    return config, mercado_data, partidas_data, mercado_status
+
+
+def load_app_data(force_refresh: bool = False):
+    """Carrega dados da aplicação, forçando renovação direta da Globo quando solicitado."""
+    if force_refresh:
+        st.cache_data.clear()
+        config = load_config()
+        api = CartolaAPI(config)
+        mercado_data = api.get_mercado(use_cache=False)
+        partidas_data = api.get_partidas(use_cache=False)
+        mercado_status = api.get_mercado_status()
+        live_round = mercado_status.get("rodada_atual") or partidas_data.get("rodada")
+        save_round_snapshot(
+            rodada=live_round,
+            mercado_data=mercado_data,
+            partidas_data=partidas_data,
+        )
+        return config, mercado_data, partidas_data, mercado_status
+    return _load_app_data_cached()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_account_summary_cached(token: str, public_team_id: int | None):
+    """Busca resumo da conta Globo (autenticada ou pública) com cache de 2 min."""
+    config = load_config()
+    api = CartolaAPI(config)
+    default_name = config.get("team_profile", {}).get("default_team_name", "M1TOS EC")
+    summary = {
+        "team_name": default_name,
+        "patrimonio": float(config.get("defaults", {}).get("budget", 136.94)),
+        "escudo_url": "",
+        "foto_perfil": "",
+        "user_glb_team": None,
+        "connected_ok": False,
+    }
+
+    if token:
+        try:
+            user_glb_team = api.get_user_team(token)
+            if user_glb_team:
+                summary["user_glb_team"] = user_glb_team
+                summary["connected_ok"] = True
+                glb_pat = (
+                    user_glb_team.get("patrimonio")
+                    or user_glb_team.get("time", {}).get("patrimonio")
+                    or user_glb_team.get("patrimonio_num")
+                )
+                if glb_pat is not None:
+                    summary["patrimonio"] = float(glb_pat)
+                time_obj = user_glb_team.get("time", {}) if isinstance(user_glb_team.get("time"), dict) else {}
+                glb_nome = time_obj.get("nome") or user_glb_team.get("nome")
+                if glb_nome:
+                    summary["team_name"] = str(glb_nome)
+                summary["escudo_url"] = time_obj.get("url_escudo_svg") or time_obj.get("url_escudo_png") or ""
+                summary["foto_perfil"] = time_obj.get("foto_perfil") or ""
+                return summary
+        except Exception as exc:
+            logger.warning("Erro ao consultar conta Globo autenticada: %s", exc)
+
+    if public_team_id:
+        try:
+            pub_team = api.get_public_team(int(public_team_id))
+            if pub_team:
+                if pub_team.get("patrimonio") is not None:
+                    summary["patrimonio"] = float(pub_team["patrimonio"])
+                time_obj = pub_team.get("time", {}) if isinstance(pub_team.get("time"), dict) else {}
+                if time_obj.get("nome"):
+                    summary["team_name"] = str(time_obj["nome"])
+                summary["escudo_url"] = time_obj.get("url_escudo_svg") or time_obj.get("url_escudo_png") or ""
+                summary["foto_perfil"] = time_obj.get("foto_perfil") or ""
+        except Exception as exc:
+            logger.warning("Erro ao consultar time público %s: %s", public_team_id, exc)
+
+    return summary
+
+
+def _clear_custom_edits():
+    for k in ("custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"):
+        st.session_state.pop(k, None)
+
+
+def _format_market_pill(status_mercado: int, rodada: int | str) -> tuple[str, str]:
+    if status_mercado == 1:
+        return f"🟢 Mercado Aberto • R{rodada}", "#34d399"
+    if status_mercado == 2:
+        return f"🔴 Mercado Fechado • R{rodada}", "#f87171"
+    if status_mercado == 6:
+        return f"⚙️ Em Apuração • R{rodada}", "#fbbf24"
+    return f"🟡 Status {status_mercado} • R{rodada}", "#fbbf24"
 
 
 def main():
+    # 0. Gate de Autenticação Fail-Closed (Senha Mestra)
+    if not require_app_auth():
+        return
+
+    # Exibir aviso persistido da última ação após rerun
+    last_notice = st.session_state.pop("last_action_notice", None)
+    if last_notice:
+        kind, msg = last_notice
+        if kind == "success":
+            st.toast(msg, icon="✅")
+        elif kind == "warning":
+            st.toast(msg, icon="⚠️")
+
     is_guest = st.session_state.get("guest_mode", False)
     is_logged_out = st.session_state.get("logged_out", False)
 
-    # Se o usuário fez logout explícito, não recupera automaticamente da nuvem/secrets
     if is_logged_out:
         session_data = None
         st.session_state["cartola_session"] = None
         st.session_state["cartola_token"] = ""
         has_active_auth = False
     else:
-        # 1. Checar Sessão de Autenticação Ativa
         session_data = st.session_state.get("cartola_session")
         if not session_data:
             session_data = AuthManager.load_active_session()
@@ -104,279 +194,430 @@ def main():
 
         has_active_auth = bool(session_data or st.session_state.get("cartola_token"))
 
-    # Se não houver autenticação e não estiver em modo visitante, exibe a tela de login como porta de entrada
     if not has_active_auth and not is_guest:
         render_login_screen()
         return
 
-    st.html('<div class="main-header">🛡️ M1TOS EC • Cartola Pro</div><div class="sub-header">Otimizador Tático Inteligente com Pontuação Esperada (xP) & Reserva de Luxo</div>')
+    st.html(
+        '<div class="main-header">🛡️ M1TOS EC • Cartola Pro</div>'
+        '<div class="sub-header">Otimizador Tático Inteligente com Pontuação Esperada (xP), Campinho 2D & Reserva de Luxo</div>'
+    )
 
-    saved_rounds = get_saved_rounds()
-    official_data = load_official_team()
-    official_round = official_data.get('rodada', 25)
+    try:
+        force_refresh_once = bool(st.session_state.pop("force_api_refresh", False))
+        config, mercado_data, partidas_data, mercado_status = load_app_data(force_refresh=force_refresh_once)
+        api = CartolaAPI(config)
+        scorer = Scorer(config)
+        optimizer = TeamOptimizer(config)
 
-    with st.sidebar:
+        raw_live_round = mercado_status.get("rodada_atual") or partidas_data.get("rodada")
+        try:
+            live_round = int(raw_live_round) if raw_live_round and str(raw_live_round) != "?" else None
+        except (TypeError, ValueError):
+            live_round = None
+        status_mercado = int(mercado_status.get("status_mercado", 1) or 1)
+
+        team_profile_cfg = config.get("team_profile", {})
+        public_team_id = None
+        try:
+            if hasattr(st, "secrets") and st.secrets.get("public_team_id"):
+                public_team_id = int(st.secrets["public_team_id"])
+            elif team_profile_cfg.get("public_team_id"):
+                public_team_id = int(team_profile_cfg["public_team_id"])
+        except Exception:
+            public_team_id = team_profile_cfg.get("public_team_id")
+
         active_token = st.session_state.get("cartola_token", "")
-        team_name_disp = "M1TOS EC"
-        patrimonio_real = 141.66
+        if session_data and not active_token:
+            active_token = session_data.get("token", "")
 
-        if session_data:
-            team_name_disp = session_data.get("team_name", "M1TOS EC")
-            patrimonio_real = float(session_data.get("patrimonio", 141.66))
-            active_token = session_data.get("token", active_token)
-
-        if active_token:
-            try:
-                temp_api = CartolaAPI(load_config())
-                user_glb_team = temp_api.get_user_team(active_token)
-                if user_glb_team:
-                    glb_pat = user_glb_team.get('patrimonio') or user_glb_team.get('time', {}).get('patrimonio') or user_glb_team.get('patrimonio_num')
-                    if glb_pat is not None:
-                        patrimonio_real = float(glb_pat)
-                        if session_data:
-                            session_data["patrimonio"] = patrimonio_real
-                    glb_nome = user_glb_team.get('time', {}).get('nome') or user_glb_team.get('nome')
-                    if glb_nome:
-                        team_name_disp = glb_nome
-                        if session_data:
-                            session_data["team_name"] = team_name_disp
-            except Exception:
-                pass
-
-        if patrimonio_real == 141.66:
-            try:
-                temp_api = CartolaAPI(load_config())
-                pub_team = temp_api.get_public_team(142227)
-                if pub_team and 'patrimonio' in pub_team:
-                    patrimonio_real = float(pub_team['patrimonio'])
-                    if session_data:
-                        session_data["patrimonio"] = patrimonio_real
-                if pub_team and 'time' in pub_team and 'nome' in pub_team['time']:
-                    team_name_disp = pub_team['time']['nome']
-            except Exception:
-                pass
-
-        # Card do Perfil do Time
-        status_color = "#38bdf8" if active_token else "#f59e0b"
-        status_text = "🟢 CONECTADO À GLOBO" if active_token else "🟡 MODO CONSULTA"
-
-        st.html(f'''
-        <div class="team-profile-card">
-            <div class="team-shield">🏆</div>
-            <div class="team-title">{team_name_disp}</div>
-            <div class="team-subtitle">Cartola FC • Temporada 2026</div>
-            <div class="market-status-pill" style="background:rgba(56,189,248,0.15);color:{status_color};border:1px solid rgba(56,189,248,0.3);">💰 PATRIMÔNIO: C$ {patrimonio_real:.2f}</div>
-            <div style="font-size:0.75rem; color:{status_color}; margin-top:5px; font-weight:600; text-align:center;">{status_text}</div>
-        </div>
-        ''')
-
-        if active_token:
-            if st.button("📥 Sincronizar com a Globo", use_container_width=True, key="btn_sync_sidebar", help="Importa e sincroniza a escalação atual salva no Cartola FC"):
-                st.session_state["trigger_sync_globo"] = True
-                st.rerun()
-            if st.button("🚪 Sair / Desconectar Conta", use_container_width=True, key="btn_logout_sidebar"):
-                AuthManager.logout()
-                st.session_state["cartola_session"] = None
-                st.session_state["cartola_token"] = ""
-                st.session_state["logged_out"] = True
-                st.session_state["guest_mode"] = False
-                st.rerun()
-        else:
-            if st.button("🔐 Conectar Conta Globo", type="primary", use_container_width=True, key="btn_login_sidebar"):
-                st.session_state["guest_mode"] = False
-                st.session_state["logged_out"] = False
-                st.rerun()
-
-        with st.sidebar.expander("🔑 Renovar Token da Globo", expanded=False):
-            st.caption("Atualize ou troque seu token sem precisar sair da conta:")
-            token_in = st.text_area("Novo Bearer Token:", height=90, key="sidebar_token_renewal_input", placeholder="Bearer eyJ...")
-            if st.button("🔄 Validar e Salvar Novo Token", use_container_width=True, key="btn_apply_token"):
-                clean_in = token_in.strip()
-                if not clean_in:
-                    st.warning("⚠️ Cole o token antes de atualizar.")
-                else:
-                    auth_in = clean_in if clean_in.startswith("Bearer ") else f"Bearer {clean_in}"
-                    valid_t, team_t = AuthManager.validate_token(auth_in)
-                    if valid_t:
-                        new_team_name = team_t.get("nome", team_name_disp) if team_t else team_name_disp
-                        new_patrimonio = float(team_t.get("patrimonio", patrimonio_real)) if team_t else patrimonio_real
-                        sess_update = {
-                            "email": session_data.get("email", "usuario@cartola.pro") if session_data else "usuario@cartola.pro",
-                            "token": auth_in,
-                            "glbid": auth_in.replace("Bearer ", ""),
-                            "authenticated_at": datetime.now().isoformat(),
-                            "team_name": new_team_name,
-                            "patrimonio": new_patrimonio
-                        }
-                        AuthManager.save_session(sess_update, save_to_cloud=True)
-                        st.session_state["cartola_session"] = sess_update
-                        st.session_state["cartola_token"] = auth_in
-                        st.session_state["logged_out"] = False
-                        st.success(f"✅ Token renovado com sucesso para **{new_team_name}**!")
-                        time.sleep(1.2)
-                        st.rerun()
-                    else:
-                        st.error("❌ Token inválido ou expirado. Tente novamente.")
-
-        # Seção 1: Modo de Operação com Rodada Dinâmica e Histórico
-        st.html('<div class="sidebar-section">📌 MODO DE OPERAÇÃO</div>')
-        app_mode = st.radio(
-            "Modo Selecionado:",
-            options=["oficial", "simulador"],
-            format_func=lambda x: f"🛡️ Time Oficial Salvo (Rodada {official_round})" if x == "oficial" else "🤖 Simulador / Novo Time",
-            index=0,
-            help=f"O modo 'Time Oficial' fixa a escalação real e imutável da Rodada {official_round}. O modo 'Simulador' permite rodar o otimizador para qualquer rodada ativa."
+        account_summary = fetch_account_summary_cached(active_token, public_team_id)
+        team_name_disp = (
+            account_summary.get("team_name")
+            or (session_data.get("team_name") if session_data else None)
+            or team_profile_cfg.get("default_team_name", "M1TOS EC")
+        )
+        patrimonio_real = float(account_summary.get("patrimonio", 136.94))
+        escudo_real_url = account_summary.get("escudo_url") or (
+            session_data.get("url_escudo_svg", "") if session_data else ""
         )
 
-        if len(saved_rounds) > 1 and app_mode == "oficial":
-            selected_history_round = st.selectbox("Consultar Rodada Histórica:", saved_rounds, index=0)
-            if selected_history_round != official_round:
-                official_data = load_official_team(rodada=selected_history_round)
-                official_round = selected_history_round
+        # Descobrir rodadas consultáveis combinando salvos + rodada viva + histórico público Globo
+        saved_rounds = get_saved_rounds()
+        consultable_set = set(saved_rounds)
+        if live_round:
+            consultable_set.add(live_round)
+            if public_team_id or active_token:
+                for r_hist in range(max(1, live_round - 8), live_round + 1):
+                    consultable_set.add(r_hist)
+        consultable_rounds = sorted(consultable_set, reverse=True) or [live_round or 1]
 
-        budget = float(patrimonio_real)
-
-        if app_mode == "simulador":
-            # Seção 2: Estratégia Tática
-            st.html('<div class="sidebar-section">📋 ESTRATÉGIA TÁTICA</div>')
-            budget = st.number_input(
-                "💰 Orçamento / Cofre (C$):",
-                min_value=40.0,
-                max_value=500.0,
-                value=round(float(patrimonio_real), 2),
-                step=1.0,
-                help="Valor máximo em cartoletas para montar o time. O Cartola FC rejeitará escalações que custem mais que o saldo disponível no seu cofre."
+        # Determinar se existe time oficial salvo/confirmado para a rodada viva
+        user_glb_team = account_summary.get("user_glb_team")
+        glb_team_round = None
+        if isinstance(user_glb_team, dict):
+            glb_team_round = user_glb_team.get("rodada") or user_glb_team.get("time", {}).get("rodada_atual")
+        has_live_team = bool(
+            live_round
+            and (
+                (live_round in saved_rounds)
+                or (glb_team_round is not None and str(glb_team_round) == str(live_round))
             )
-            config_preview = load_config()
-            available_formations = ["auto"] + list(config_preview.get('formations', {}).keys())
-            formation_option = st.selectbox(
-                "Esquema Tático:",
-                options=available_formations,
-                format_func=lambda x: "⭐ Automática (Melhor Formação)" if x == "auto" else f"Formação {x}",
-                index=0,
-                help="A opção Automática testa todas as 5 formações e escolhe a que projeta a maior pontuação global."
+        )
+
+        # Resolução inicial inteligente (evita prender usuário na Rodada 32 quando nova rodada está aberta)
+        if "app_mode_radio" not in st.session_state:
+            if live_round and status_mercado == 1 and not has_live_team:
+                st.session_state["app_mode_radio"] = "simulador"
+            else:
+                st.session_state["app_mode_radio"] = "oficial"
+
+        if "selected_official_round" not in st.session_state or (
+            st.session_state["selected_official_round"] not in consultable_rounds
+        ):
+            if live_round and (has_live_team or status_mercado != 1):
+                st.session_state["selected_official_round"] = live_round
+            else:
+                st.session_state["selected_official_round"] = consultable_rounds[0]
+
+        with st.sidebar:
+            # 1. BLOCO 1: MEU CLUBE & MERCADO
+            status_color = "#38bdf8" if active_token else "#f59e0b"
+            status_text = (
+                "🟢 CONECTADO À GLOBO"
+                if (active_token and account_summary.get("connected_ok"))
+                else ("🟠 TOKEN INVÁLIDO / EXPIRADO" if active_token else "🟡 MODO SIMULADOR / PÚBLICO")
+            )
+            mkt_label, mkt_color = _format_market_pill(status_mercado, live_round or "?")
+            safe_escudo = safe_url(escudo_real_url)
+            shield_html = (
+                f'<img src="{safe_escudo}" class="team-shield-img"/>'
+                if safe_escudo
+                else '<div class="team-shield">🏆</div>'
             )
 
-            max_per_club = st.slider(
-                "Máx. Jogadores por Clube:",
-                min_value=2,
-                max_value=7,
-                value=5,
-                help="Limite de segurança para evitar dependência excessiva de uma única equipe."
+            st.html(
+                f"""
+                <div class="team-profile-card">
+                    {shield_html}
+                    <div class="team-title">{esc(team_name_disp)}</div>
+                    <div class="team-subtitle">Cartola FC • Temporada 2026</div>
+                    <div class="market-status-pill" style="background:rgba(56,189,248,0.15);color:#38bdf8;border:1px solid rgba(56,189,248,0.3);">💰 PATRIMÔNIO: C$ {patrimonio_real:.2f}</div><br/>
+                    <div class="market-status-pill" style="color:{mkt_color};border-color:{mkt_color}55;">{esc(mkt_label)}</div>
+                    <div style="font-size:0.74rem; color:{status_color}; margin-top:6px; font-weight:700; text-align:center;">{esc(status_text)}</div>
+                </div>
+                """
             )
 
-            avoid_conflict = st.checkbox(
-                "🛡️ Evitar Ataque vs Defesa (Proteção SG)",
-                value=config_preview.get('defaults', {}).get('avoid_attack_vs_defense_conflict', True),
-                help="Impede a escalação de atacantes ou meias contra os defensores escalados no mesmo confronto, eliminando canibalização de SG."
+            if active_token:
+                sb_c1, sb_c2 = st.columns(2)
+                with sb_c1:
+                    if st.button(
+                        "📥 Sincronizar",
+                        use_container_width=True,
+                        key="btn_sync_sidebar",
+                        help="Puxa o time salvo na sua conta do Cartola FC",
+                    ):
+                        st.session_state["trigger_sync_globo"] = True
+                        st.rerun()
+                with sb_c2:
+                    if st.button("🚪 Desconectar", use_container_width=True, key="btn_logout_sidebar"):
+                        AuthManager.logout()
+                        st.session_state["cartola_session"] = None
+                        st.session_state["cartola_token"] = ""
+                        st.session_state["logged_out"] = True
+                        st.session_state["guest_mode"] = False
+                        st.rerun()
+            else:
+                if st.button("🔐 Conectar Conta Globo", type="primary", use_container_width=True, key="btn_login_sidebar"):
+                    st.session_state["guest_mode"] = False
+                    st.session_state["logged_out"] = False
+                    st.rerun()
+
+            with st.expander("🔑 Renovar Token da Globo", expanded=False):
+                st.caption("Atualize ou troque seu token sem precisar sair da conta:")
+                token_in = st.text_area(
+                    "Novo Bearer Token:",
+                    height=85,
+                    key="sidebar_token_renewal_input",
+                    placeholder="Bearer eyJ...",
+                )
+                if st.button("🔄 Validar e Salvar Novo Token", use_container_width=True, key="btn_apply_token"):
+                    auth_in, raw_in = clean_bearer_token(token_in)
+                    if not auth_in:
+                        st.warning("⚠️ Cole o token antes de atualizar.")
+                    else:
+                        valid_t, team_t = AuthManager.validate_token(auth_in)
+                        if valid_t:
+                            new_team_name = team_t.get("nome", team_name_disp) if team_t else team_name_disp
+                            new_patrimonio = float(team_t.get("patrimonio", patrimonio_real)) if team_t else patrimonio_real
+                            sess_update = {
+                                "email": session_data.get("email", "usuario@cartola.pro")
+                                if session_data
+                                else "usuario@cartola.pro",
+                                "token": auth_in,
+                                "glbid": raw_in,
+                                "authenticated_at": datetime.now().isoformat(),
+                                "team_name": new_team_name,
+                                "patrimonio": new_patrimonio,
+                                "foto_perfil": team_t.get("foto_perfil", "") if team_t else "",
+                                "url_escudo_svg": team_t.get("url_escudo_svg", "") if team_t else "",
+                            }
+                            _, saved_cloud, cloud_err = AuthManager.save_session(sess_update, save_to_cloud=True)
+                            st.session_state["cartola_session"] = sess_update
+                            st.session_state["cartola_token"] = auth_in
+                            st.session_state["logged_out"] = False
+                            st.cache_data.clear()
+                            msg = f"✅ Token renovado para {new_team_name}!"
+                            if not saved_cloud and cloud_err == "readonly":
+                                msg += " (Salvo localmente; GSheets em leitura)."
+                            st.session_state["last_action_notice"] = ("success", msg)
+                            st.rerun()
+                        else:
+                            st.error("❌ Token inválido ou expirado.")
+
+            # 2. BLOCO 2: MODO & RODADA
+            st.html('<div class="sidebar-section">📌 MODO & RODADA</div>')
+
+            selected_round_preview = st.session_state.get("selected_official_round", consultable_rounds[0])
+            app_mode = st.radio(
+                "Modo de Operação:",
+                options=["oficial", "simulador"],
+                format_func=lambda x: (
+                    f"🛡️ Time Oficial (R{selected_round_preview})"
+                    if x == "oficial"
+                    else f"🤖 Simulador (R{live_round or '?'})"
+                ),
+                key="app_mode_radio",
+                help="No Time Oficial você acompanha a escalação da rodada selecionada; no Simulador você otimiza um novo time.",
             )
 
-            # Reset automático de modificações manuais caso mude de tática ou orçamento
-            last_b = st.session_state.get("last_tactical_budget")
-            last_f = st.session_state.get("last_tactical_formation")
-            if (last_b is not None and abs(last_b - budget) > 0.01) or (last_f is not None and last_f != formation_option):
-                for k in ["custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"]:
-                    st.session_state.pop(k, None)
-            st.session_state["last_tactical_budget"] = budget
-            st.session_state["last_tactical_formation"] = formation_option
-        else:
-            budget = float(official_data.get('total_cost', patrimonio_real))
-            formation_option = "4-3-3"
-            max_per_club = 5
-            avoid_conflict = True
+            official_round = selected_round_preview
+            if app_mode == "oficial":
+                chosen_round = st.selectbox(
+                    "Rodada Consultada:",
+                    options=consultable_rounds,
+                    index=consultable_rounds.index(selected_round_preview)
+                    if selected_round_preview in consultable_rounds
+                    else 0,
+                    format_func=lambda r: (
+                        f"Rodada {r} (Atual • Globo)"
+                        if live_round and int(r) == int(live_round)
+                        else (f"Rodada {r} (Salva)" if r in saved_rounds else f"Rodada {r} (API Globo)")
+                    ),
+                    key="sidebar_round_selectbox",
+                )
+                if chosen_round != selected_round_preview:
+                    st.session_state["selected_official_round"] = chosen_round
+                    _clear_custom_edits()
+                    st.rerun()
+                official_round = chosen_round
 
-        # Conexão com a API
-        st.html('<div class="sidebar-section">🔄 ATUALIZAÇÃO DA API</div>')
-        force_refresh = st.checkbox("Forçar atualização ao vivo da Globo", value=False)
+            # 3. BLOCO 3: ESTRATÉGIA DO OTIMIZADOR
+            strategies_cfg = config.get("strategies", {})
+            strategy_mode = "mitada"
+            budget = float(patrimonio_real)
 
-        if app_mode == "simulador":
-            st.markdown("")
-            if st.button("🚀 OTIMIZAR NOVO TIME", type="primary", use_container_width=True, key="btn_run_optimizer"):
-                for k in ["custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"]:
-                    if k in st.session_state:
-                        del st.session_state[k]
+            if app_mode == "simulador":
+                st.html('<div class="sidebar-section">📋 ESTRATÉGIA DO OTIMIZADOR</div>')
+                strategy_mode = st.selectbox(
+                    "Perfil Estratégico:",
+                    options=["mitada", "equilibrado", "valorizacao"],
+                    format_func=lambda k: strategies_cfg.get(k, {}).get("label", k.title()),
+                    index=0,
+                    help="Mitada busca teto explosivo; Regularidade foca em xP consistente; Valorização prioriza ganho de cartoletas.",
+                    key="sidebar_strategy_mode",
+                )
+                budget = st.number_input(
+                    "💰 Orçamento / Cofre (C$):",
+                    min_value=10.0,
+                    max_value=1000.0,
+                    value=min(1000.0, max(10.0, round(float(patrimonio_real), 2))),
+                    step=1.0,
+                    help="Valor máximo em cartoletas para montar o time.",
+                    key="sidebar_budget_input",
+                )
+                available_formations = ["auto"] + list(config.get("formations", {}).keys())
+                formation_option = st.selectbox(
+                    "Esquema Tático:",
+                    options=available_formations,
+                    format_func=lambda x: (
+                        "⭐ Automática (Melhor das 7)" if x == "auto" else f"Formação {x}"
+                    ),
+                    index=0,
+                    help="A opção Automática testa todas as 7 formações oficiais e escolhe a melhor para a estratégia.",
+                    key="sidebar_formation_select",
+                )
+                max_per_club = st.slider(
+                    "Máx. Jogadores por Clube:",
+                    min_value=2,
+                    max_value=7,
+                    value=int(config.get("defaults", {}).get("max_players_per_club", 5)),
+                    key="sidebar_max_club_slider",
+                )
+                avoid_conflict = st.checkbox(
+                    "🛡️ Evitar Ataque vs Defesa (Proteção SG)",
+                    value=bool(config.get("defaults", {}).get("avoid_attack_vs_defense_conflict", True)),
+                    key="sidebar_avoid_conflict",
+                )
+
+                tactical_sig = (round(float(budget), 2), formation_option, max_per_club, avoid_conflict, strategy_mode)
+                last_sig = st.session_state.get("last_tactical_signature")
+                if last_sig is not None and last_sig != tactical_sig and st.session_state.get("custom_mode_owner") == "simulador":
+                    _clear_custom_edits()
+                st.session_state["last_tactical_signature"] = tactical_sig
+            else:
+                formation_option = "4-3-3"
+                max_per_club = int(config.get("defaults", {}).get("max_players_per_club", 5))
+                avoid_conflict = True
+
+            # 4. BLOCO 4: DADOS, NUVEM & EXPORTAÇÃO
+            st.html('<div class="sidebar-section">🔄 DADOS & NUVEM</div>')
+            if st.button("🔄 Atualizar Mercado & Conta", use_container_width=True, key="btn_force_refresh_sidebar"):
+                st.session_state["force_api_refresh"] = True
+                st.session_state["last_manual_refresh"] = datetime.now().strftime("%H:%M:%S")
+                st.toast("Atualizando dados ao vivo da Globo...", icon="📡")
                 st.rerun()
 
+            if st.session_state.get("last_manual_refresh"):
+                st.caption(f"Última atualização manual: {st.session_state['last_manual_refresh']}")
 
-        # Placeholder para o botão de exportação na Sidebar
-        export_sidebar_placeholder = st.sidebar.empty()
+            export_sidebar_placeholder = st.sidebar.empty()
 
-        # Seção de Sincronização em Nuvem & Backup
-        st.html('<div class="sidebar-section">☁️ SINCRONIZAÇÃO EM NUVEM</div>')
-        if is_gsheets_configured():
-            if has_gsheets_write_permission():
-                st.success("🟢 Google Sheets Conectado (CRUD)", icon="☁️")
+            if is_gsheets_configured():
+                if has_gsheets_write_permission():
+                    st.success("🟢 Google Sheets (CRUD Ativo)", icon="☁️")
+                else:
+                    st.warning("🟠 Google Sheets (Somente Leitura)", icon="☁️")
+                    with st.expander("🔧 Como ativar Escrita (CRUD)"):
+                        st.markdown(
+                            "Seu `secrets.toml` possui apenas a URL pública (`spreadsheet`), permitindo **leitura** apenas. "
+                            "Para gravar escalações e token criptografado na nuvem:\n"
+                            "1. Crie uma **Service Account** no Google Cloud e ative a API Google Sheets.\n"
+                            "2. Compartilhe a planilha privada como **Editor** apenas com o `client_email`.\n"
+                            "3. Adicione no `[connections.gsheets]` dos **Secrets**:"
+                        )
+                        st.code(
+                            '[connections.gsheets]\n'
+                            'spreadsheet = "URL_DA_PLANILHA"\n'
+                            'type = "service_account"\n'
+                            'project_id = "seu-projeto"\n'
+                            'private_key_id = "..."\n'
+                            'private_key = "-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----\\n"\n'
+                            'client_email = "bot@seu-projeto.iam.gserviceaccount.com"',
+                            language="toml",
+                        )
             else:
-                st.info("🟡 Google Sheets Conectado (Leitura)", icon="☁️")
-        else:
-            st.info("🟡 Armazenamento Local Ativo", icon="💾")
-            with st.expander("ℹ️ Como ligar Google Sheets"):
-                st.markdown("""
-                **Para salvar na nuvem:**
-                1. Conecte sua planilha Google no Streamlit Secrets (`[connections.gsheets]`).
-                2. Cada time salvo será gravado instantaneamente na sua planilha do Google Drive.
-                """)
+                st.info("💾 Armazenamento Local Ativo", icon="💾")
 
-        with st.expander("📥 Backup & Restauração (.json)"):
+            backup_expander_placeholder = st.sidebar.empty()
+
+            if st.button("🔒 Trancar Painel", use_container_width=True, key="btn_lock_panel"):
+                st.session_state["app_authenticated"] = False
+                st.rerun()
+
+            st.html(
+                '<div class="sidebar-footer">M1TOS EC • MILP + Dark Pro<br>© 2026 Cartola Bot Pro</div>'
+            )
+
+        rodada_num = live_round or partidas_data.get("rodada", "?")
+
+        # Sincronização explícita disparada pela sidebar
+        if st.session_state.get("trigger_sync_globo"):
+            st.session_state["trigger_sync_globo"] = False
+            token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
+            with st.spinner("📥 Sincronizando escalação diretamente da Globo..."):
+                sync_ok, sync_msg = sync_team_from_globo(
+                    api,
+                    token_to_use,
+                    rodada_num,
+                    mercado_data,
+                    partidas_data,
+                    scorer,
+                    formations_cfg=config.get("formations"),
+                )
+                if sync_ok:
+                    st.cache_data.clear()
+                    st.session_state["last_action_notice"] = ("success", sync_msg)
+                    st.rerun()
+                else:
+                    st.error(f"❌ {sync_msg}")
+
+        # Resolver dados do Time Oficial na rodada consultada (Snapshot salvo -> API Globo -> Público)
+        official_data = None
+        if app_mode == "oficial":
+            official_data = fetch_team_for_round(
+                api=api,
+                token=active_token,
+                public_team_id=public_team_id,
+                target_round=int(official_round),
+                live_round=live_round,
+                status_mercado=status_mercado,
+                mercado_data=mercado_data,
+                partidas_data=partidas_data,
+                scorer=scorer,
+                formations_cfg=config.get("formations"),
+            )
+            if not official_data:
+                official_data = {
+                    "rodada": official_round,
+                    "formation": "4-3-3",
+                    "starters_ids": [],
+                    "captain_id": 0,
+                    "reserves_ids": {},
+                    "super_sub_pos": "Atacante",
+                }
+        else:
+            official_data = {
+                "rodada": rodada_num,
+                "formation": formation_option if formation_option != "auto" else "4-3-3",
+                "starters_ids": [],
+                "captain_id": 0,
+                "reserves_ids": {},
+                "super_sub_pos": "Atacante",
+            }
+
+        official_starters_ids = official_data.get("starters_ids", [])
+        official_captain_id = official_data.get("captain_id", 0)
+        official_reserves_ids = official_data.get("reserves_ids", {})
+        official_super_sub_pos = official_data.get("super_sub_pos", "Atacante")
+
+        # Preencher expander de Backup/Restauração agora que official_data está pronto
+        with backup_expander_placeholder.expander("📥 Backup & Restauração (.json)"):
             curr_team_json = json.dumps(official_data, indent=2, ensure_ascii=False)
             st.download_button(
                 label=f"💾 Baixar Escalação R{official_round} (.json)",
                 data=curr_team_json,
                 file_name=f"escalacao_m1tos_rodada_{official_round}.json",
                 mime="application/json",
-                use_container_width=True
+                use_container_width=True,
             )
             uploaded_json = st.file_uploader("Restaurar arquivo .json:", type=["json"], key="upload_backup_team")
             if uploaded_json is not None:
-                try:
-                    restored_data = json.load(uploaded_json)
-                    if "rodada" in restored_data and ("starters_ids" in restored_data or "starters" in restored_data):
-                        r_num = restored_data["rodada"]
+                raw_bytes = uploaded_json.getvalue()
+                file_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if st.session_state.get("last_uploaded_backup_sha256") != file_sha:
+                    try:
+                        r_num, restored_data, target_hist_path = validate_backup_payload(
+                            raw_bytes, historico_dir=HISTORICO_DIR
+                        )
                         os.makedirs(HISTORICO_DIR, exist_ok=True)
-                        with open(os.path.join(HISTORICO_DIR, f"rodada_{r_num}.json"), 'w', encoding='utf-8') as f:
+                        with open(target_hist_path, "w", encoding="utf-8") as f:
                             json.dump(restored_data, f, indent=2, ensure_ascii=False)
-                        with open(OFFICIAL_FILE, 'w', encoding='utf-8') as f:
+                        with open(OFFICIAL_FILE, "w", encoding="utf-8") as f:
                             json.dump(restored_data, f, indent=2, ensure_ascii=False)
-                        st.success(f"✅ Escalação da Rodada {r_num} restaurada com sucesso!")
+                        st.session_state["last_uploaded_backup_sha256"] = file_sha
+                        st.session_state["selected_official_round"] = r_num
+                        st.session_state["app_mode_radio"] = "oficial"
+                        _clear_custom_edits()
+                        st.session_state["last_action_notice"] = (
+                            "success",
+                            f"✅ Escalação da Rodada {r_num} restaurada com sucesso!",
+                        )
                         st.rerun()
-                    else:
-                        st.error("Arquivo JSON inválido para escalação.")
-                except Exception as e:
-                    st.error(f"Erro ao ler arquivo: {e}")
-
-        # Rodapé da Sidebar
-        st.html('''
-        <div class="sidebar-footer">
-            M1TOS EC • Powered by MILP Optimization<br>
-            © 2026 Cartola Bot Pro
-        </div>
-        ''')
-
-
-    try:
-        config, mercado_data, partidas_data = load_app_data(use_cache=not force_refresh)
-        api = CartolaAPI(config)
-        scorer = Scorer(config)
-        optimizer = TeamOptimizer(config)
-
-        rodada_num = partidas_data.get('rodada', '?')
-        official_starters_ids = official_data.get('starters_ids', [])
-        official_captain_id = official_data.get('captain_id', 0)
-        official_reserves_ids = official_data.get('reserves_ids', {})
-        official_super_sub_pos = official_data.get('super_sub_pos', 'Atacante')
-
-        # Se foi disparada sincronização com a Globo pelo menu lateral
-        if st.session_state.get("trigger_sync_globo"):
-            st.session_state["trigger_sync_globo"] = False
-            token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
-            with st.spinner("📥 Sincronizando escalação diretamente da Globo..."):
-                sync_ok, sync_msg = sync_team_from_globo(api, token_to_use, rodada_num, mercado_data, partidas_data, scorer)
-                if sync_ok:
-                    st.success(f"✅ {sync_msg}")
-                    time.sleep(1.2)
-                    st.rerun()
-                else:
-                    st.error(f"❌ {sync_msg}")
+                    except Exception as exc:
+                        st.session_state["last_uploaded_backup_sha256"] = file_sha
+                        st.error(f"Arquivo inválido: {exc}")
 
         target_ids = (official_starters_ids + list(official_reserves_ids.values())) if app_mode == "oficial" else None
         with st.spinner("Processando dados dos atletas e confrontos..."):
@@ -389,160 +630,239 @@ def main():
             all_formations_summary = None
 
             if app_mode == "oficial":
-                if str(rodada_num) != str(official_round) and rodada_num != '?':
-                    st.info(f"📜 **Histórico / Time Oficial (Rodada {official_round})** — A Globo já abriu a **Rodada {rodada_num}**. Acesse o **Simulador** quando quiser escalar o novo time!")
+                if live_round and int(official_round) != int(live_round):
+                    st.info(
+                        f"📜 **Histórico Oficial (Rodada {official_round})** — A rodada atual na Globo é a **Rodada {live_round}**. "
+                        "Use o **Simulador** na barra lateral para montar a escalação atual!"
+                    )
+                elif official_data.get("_source") == "globo_api":
+                    st.success(f"🛡️ **Time Oficial (Rodada {official_round})** — Sincronizado diretamente da API da Globo.")
                 else:
-                    st.success(f"🛡️ **Time Oficial do M1TOS EC (Rodada {official_round})** — Acompanhamento ao vivo sincronizado com a Globo.")
+                    st.success(f"🛡️ **Time Oficial (Rodada {official_round})** — Escalação salva em histórico.")
 
-                chosen_formation = "4-3-3"
-
-                # Se houver snapshot congelado com preços e xP originais, usa diretamente
-                if official_data.get('starters'):
-                    selected_df = pd.DataFrame(official_data['starters'])
-                    reservas = {pos: pd.Series(r) for pos, r in official_data.get('reserves', {}).items()}
-                else:
-                    selected_df = df[df['ID'].isin(official_starters_ids)].copy()
-                    selected_df['Is_Capitao'] = (selected_df['ID'] == official_captain_id)
+                if official_data.get("starters"):
+                    selected_df = pd.DataFrame(official_data["starters"])
+                    reservas = {pos: pd.Series(r) for pos, r in official_data.get("reserves", {}).items()}
+                elif official_starters_ids:
+                    selected_df = df[df["ID"].isin(official_starters_ids)].copy()
+                    selected_df["Is_Capitao"] = selected_df["ID"] == official_captain_id
                     reservas = {}
                     for pos, r_id in official_reserves_ids.items():
-                        r_sub = df[df['ID'] == r_id]
+                        r_sub = df[df["ID"] == r_id]
                         if not r_sub.empty:
                             r_series = r_sub.iloc[0].copy()
-                            worst_starter_xp = selected_df[selected_df['Posicao'] == pos]['Media_Ajustada'].min() if not selected_df[selected_df['Posicao'] == pos].empty else 0
-                            r_series['Worst_Starter_XP'] = worst_starter_xp
-                            r_series['Expected_Gain'] = round(max(0.0, (r_series.get('Upside', r_series.get('Media_Ajustada', 0)) - worst_starter_xp) * 0.4), 2)
+                            starter_pos = selected_df[selected_df["Posicao"] == pos]
+                            non_cap = starter_pos[starter_pos["ID"] != official_captain_id]
+                            worst_xp = float(non_cap["Media_Ajustada"].min()) if not non_cap.empty else 0.0
+                            r_series["Worst_Starter_XP"] = worst_xp
+                            r_xp = float(r_series.get("Media_Ajustada", 0.0) or 0.0)
+                            r_up = float(r_series.get("Upside", r_xp) or r_xp)
+                            gain = round(max(0.0, (r_up - worst_xp) * 0.35 + max(0.0, r_xp - worst_xp) * 0.25), 2)
+                            r_series["Expected_Gain"] = gain
+                            r_series["Luxury_Gain"] = gain
                             reservas[pos] = r_series
+                else:
+                    st.warning(
+                        f"⚠️ Nenhuma escalação oficial encontrada para a Rodada {official_round}. "
+                        "Mude para o **Simulador** ou clique em **📥 Puxar da Globo**."
+                    )
+                    return
+
+                chosen_formation = official_data.get("formation") or infer_formation(
+                    selected_df, config.get("formations")
+                )
             else:
                 optimizer.avoid_attack_vs_defense_conflict = avoid_conflict
                 if formation_option == "auto":
-                    try:
-                        chosen_formation, selected_df, best_score, all_formations_summary = optimizer.optimize_best_formation(
-                            df, budget=budget, max_players_per_club=max_per_club,
-                            avoid_attack_vs_defense_conflict=avoid_conflict
-                        )
-                    except TypeError:
-                        chosen_formation, selected_df, best_score, all_formations_summary = optimizer.optimize_best_formation(
-                            df, budget=budget, max_players_per_club=max_per_club
-                        )
+                    chosen_formation, selected_df, _, all_formations_summary = optimizer.optimize_best_formation(
+                        df,
+                        budget=budget,
+                        max_players_per_club=max_per_club,
+                        avoid_attack_vs_defense_conflict=avoid_conflict,
+                        strategy_mode=strategy_mode,
+                    )
                 else:
                     chosen_formation = formation_option
-                    try:
-                        selected_df = optimizer.optimize(
-                            df, budget=budget, formation_name=chosen_formation, max_players_per_club=max_per_club,
-                            avoid_attack_vs_defense_conflict=avoid_conflict
-                        )
-                    except TypeError:
-                        selected_df = optimizer.optimize(
-                            df, budget=budget, formation_name=chosen_formation, max_players_per_club=max_per_club
-                        )
+                    selected_df = optimizer.optimize(
+                        df,
+                        budget=budget,
+                        formation_name=chosen_formation,
+                        max_players_per_club=max_per_club,
+                        avoid_attack_vs_defense_conflict=avoid_conflict,
+                        strategy_mode=strategy_mode,
+                    )
 
                 if selected_df is None or selected_df.empty:
-                    st.error("Não foi possível montar um time completo com esse orçamento. Tente aumentar o valor em cartoletas.")
+                    st.error(
+                        "Não foi possível montar um time completo com esse orçamento e restrições. "
+                        "Aumente o orçamento ou selecione Formação Automática."
+                    )
                     return
 
-                reservas = optimizer.get_reservas(df, selected_df)
+                cap_init = (
+                    int(selected_df[selected_df["Is_Capitao"]].iloc[0]["ID"])
+                    if "Is_Capitao" in selected_df.columns and selected_df["Is_Capitao"].any()
+                    else int(selected_df.iloc[0]["ID"])
+                )
+                reservas = optimizer.get_reservas(df, selected_df, captain_id=cap_init)
 
-            # Verificar se o usuário fez substituições personalizadas manuais na sessão
+            # Aplicar edições manuais de sessão
+            has_draft_edits = False
             if "custom_starters_df" in st.session_state and st.session_state.get("custom_mode_owner") == app_mode:
                 selected_df = st.session_state["custom_starters_df"]
-                reservas = optimizer.get_reservas(df, selected_df)
+                has_draft_edits = True
+                chosen_formation = infer_formation(selected_df, config.get("formations"))
+                cap_tmp = (
+                    int(selected_df[selected_df["Is_Capitao"]].iloc[0]["ID"])
+                    if "Is_Capitao" in selected_df.columns and selected_df["Is_Capitao"].any()
+                    else None
+                )
+                reservas = optimizer.get_reservas(df, selected_df, captain_id=cap_tmp)
 
         reservas = reservas or {}
         if "custom_reserves" in st.session_state and st.session_state.get("custom_mode_owner") == app_mode:
+            has_draft_edits = True
             reservas = dict(reservas)
             for pos_name, r_cand in st.session_state["custom_reserves"].items():
                 reservas[pos_name] = r_cand
 
-        capitao_row = selected_df[selected_df['Is_Capitao']].iloc[0] if 'Is_Capitao' in selected_df.columns and selected_df['Is_Capitao'].any() else selected_df.iloc[0]
-        capitao_nome = capitao_row['Nome']
-        capitao_extra = capitao_row['Media_Ajustada'] * 0.5
-        total_xp = selected_df['Media_Ajustada'].sum() + capitao_extra
-        total_cost = selected_df['Preco'].sum()
-        budget_left = budget - total_cost
+        if "custom_super_sub_pos" in st.session_state:
+            has_draft_edits = True
 
-        # Controles Rápidos: Capitão, Reserva de Luxo & Reset de Modificações
+        # Identificação segura de Capitão por ID (excluindo Técnico)
+        non_coach_df = selected_df[selected_df["Posicao"] != "Técnico"]
+        cap_pool_df = non_coach_df if not non_coach_df.empty else selected_df
+        if "Is_Capitao" in cap_pool_df.columns and cap_pool_df["Is_Capitao"].any():
+            capitao_row = cap_pool_df[cap_pool_df["Is_Capitao"]].iloc[0]
+        else:
+            capitao_row = cap_pool_df.sort_values(by="Media_Ajustada", ascending=False).iloc[0]
+
+        captain_id = int(capitao_row["ID"])
+        capitao_nome = str(capitao_row["Nome"])
+        capitao_extra = float(capitao_row["Media_Ajustada"]) * 0.5
+        total_xp = float(selected_df["Media_Ajustada"].sum() + capitao_extra)
+        total_cost = float(selected_df["Preco"].sum())
+        budget_left = float(budget) - total_cost
+
+        # Controles Rápidos: Capitão (por ID, sem Técnico), Reserva de Luxo & Reset
         with st.container():
             ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([3, 3, 2])
             with ctrl_c1:
-                current_cap = selected_df[selected_df['Is_Capitao']]['Nome'].values[0] if 'Is_Capitao' in selected_df.columns and selected_df['Is_Capitao'].any() else selected_df.iloc[0]['Nome']
-                cap_options = selected_df['Nome'].tolist()
-                cap_idx = cap_options.index(current_cap) if current_cap in cap_options else 0
-                new_cap_name = st.selectbox("👑 Capitão (1.5x Pontos):", options=cap_options, index=cap_idx)
-                if new_cap_name != current_cap:
+                cap_options_ids = [int(x) for x in cap_pool_df["ID"].tolist()]
+                cap_map = {int(row["ID"]): row for _, row in cap_pool_df.iterrows()}
+                cap_idx = cap_options_ids.index(captain_id) if captain_id in cap_options_ids else 0
+                new_cap_id = st.selectbox(
+                    "👑 Capitão (1.5x Pontos):",
+                    options=cap_options_ids,
+                    index=cap_idx,
+                    format_func=lambda cid, cmap=cap_map: (
+                        f"{cmap[int(cid)]['Nome']} ({cmap[int(cid)]['Clube']} • xP {float(cmap[int(cid)]['Media_Ajustada']):.2f})"
+                        if int(cid) in cmap
+                        else str(cid)
+                    ),
+                    key="quick_captain_id_select",
+                )
+                if int(new_cap_id) != captain_id:
                     updated_df = selected_df.copy()
-                    updated_df['Is_Capitao'] = (updated_df['Nome'] == new_cap_name)
+                    updated_df["Is_Capitao"] = updated_df["ID"].astype(int) == int(new_cap_id)
                     st.session_state["custom_starters_df"] = updated_df
                     st.session_state["custom_mode_owner"] = app_mode
                     st.rerun()
 
             with ctrl_c2:
                 if reservas:
-                    all_reservas = {k: v for k, v in reservas.items() if hasattr(v, 'get')}
-                    sub_res_names = [f"{r.get('Nome')} ({pos} - {r.get('Clube')})" for pos, r in all_reservas.items()]
+                    all_reservas = {k: v for k, v in reservas.items() if hasattr(v, "get")}
                     sub_res_keys = list(all_reservas.keys())
-                    super_sub_pos_chosen = st.session_state.get("custom_super_sub_pos", official_super_sub_pos or "Atacante")
+                    auto_best_super = optimizer.select_best_super_sub(all_reservas, selected_df, captain_id=captain_id)
+                    default_super_pos = (
+                        official_super_sub_pos
+                        if app_mode == "oficial" and official_super_sub_pos in sub_res_keys
+                        else (auto_best_super or (sub_res_keys[0] if sub_res_keys else "Atacante"))
+                    )
+                    super_sub_pos_chosen = st.session_state.get("custom_super_sub_pos", default_super_pos)
                     if super_sub_pos_chosen not in sub_res_keys:
-                        super_sub_pos_chosen = "Atacante" if "Atacante" in sub_res_keys else (sub_res_keys[0] if sub_res_keys else "Meia")
+                        super_sub_pos_chosen = auto_best_super or (sub_res_keys[0] if sub_res_keys else "Meia")
                     curr_res_idx = sub_res_keys.index(super_sub_pos_chosen) if super_sub_pos_chosen in sub_res_keys else 0
-                    chosen_res_label = st.selectbox("⭐ Reserva de Luxo (Banco):", options=sub_res_names, index=curr_res_idx)
-                    chosen_idx = sub_res_names.index(chosen_res_label)
-                    chosen_pos = sub_res_keys[chosen_idx]
+                    chosen_pos = st.selectbox(
+                        "⭐ Reserva de Luxo (Banco):",
+                        options=sub_res_keys,
+                        index=curr_res_idx,
+                        format_func=lambda p_key, ares=all_reservas: (
+                            f"{ares[p_key].get('Nome')} ({p_key} - {ares[p_key].get('Clube')} • "
+                            f"+{float(ares[p_key].get('Luxury_Gain', ares[p_key].get('Expected_Gain', 0))):.2f})"
+                            if p_key in ares
+                            else str(p_key)
+                        ),
+                        key="quick_super_sub_pos_select",
+                    )
                     if chosen_pos != super_sub_pos_chosen:
                         st.session_state["custom_super_sub_pos"] = chosen_pos
                         st.rerun()
+                else:
+                    super_sub_pos_chosen = "Atacante"
 
             with ctrl_c3:
                 st.write("")
                 st.write("")
-                if "custom_starters_df" in st.session_state or "custom_super_sub_pos" in st.session_state or "custom_reserves" in st.session_state:
+                if has_draft_edits:
                     if st.button("⏪ Resetar Modificações", use_container_width=True, key="btn_reset_custom_team"):
-                        for k in ["custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"]:
-                            if k in st.session_state:
-                                del st.session_state[k]
+                        _clear_custom_edits()
                         st.rerun()
 
-        # Determinar super_sub ativo
-        super_sub_pos_chosen = st.session_state.get("custom_super_sub_pos", official_super_sub_pos or "Atacante")
         super_sub_id = None
         super_sub_name = ""
-        if reservas:
-            if super_sub_pos_chosen not in reservas:
-                # Priorizar ofensivos (Atacante > Meia) ou maior upside geral
-                preferred_order = ['Atacante', 'Meia', 'Lateral', 'Zagueiro', 'Goleiro']
-                super_sub_pos_chosen = next((p for p in preferred_order if p in reservas), list(reservas.keys())[0])
-            if super_sub_pos_chosen in reservas:
-                r_active = reservas[super_sub_pos_chosen]
-                super_sub_id = r_active.get('ID') if hasattr(r_active, 'get') else None
-                super_sub_name = r_active.get('Nome') if hasattr(r_active, 'get') else ""
+        if reservas and super_sub_pos_chosen in reservas and hasattr(reservas[super_sub_pos_chosen], "get"):
+            r_active = reservas[super_sub_pos_chosen]
+            super_sub_id = int(r_active["ID"]) if r_active.get("ID") is not None else None
+            super_sub_name = str(r_active.get("Nome", ""))
 
-        # 1. Cards de Resumo no Topo
+        # Cards de Resumo no Topo
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            st.html(f'<div class="metric-card"><div class="metric-title">🚀 Pontuação Esperada</div><div class="metric-value">{total_xp:.2f} pts</div></div>')
+            st.html(
+                f'<div class="metric-card"><div class="metric-title">🚀 Pontuação Esperada</div>'
+                f'<div class="metric-value">{total_xp:.2f} pts</div></div>'
+            )
         with c2:
-            st.html(f'<div class="metric-card"><div class="metric-title">💎 Custo dos Titulares</div><div class="metric-value">C$ {total_cost:.2f}</div></div>')
+            st.html(
+                f'<div class="metric-card"><div class="metric-title">💎 Custo dos Titulares</div>'
+                f'<div class="metric-value">C$ {total_cost:.2f}</div></div>'
+            )
         with c3:
             if budget_left < 0:
-                st.html(f'<div class="metric-card" style="border:1px solid #ef4444;"><div class="metric-title" style="color:#ef4444;">⚠️ Saldo Estourado</div><div class="metric-value" style="color:#ef4444;">C$ {budget_left:.2f}</div></div>')
+                st.html(
+                    f'<div class="metric-card" style="border:1px solid #ef4444;">'
+                    f'<div class="metric-title" style="color:#ef4444;">⚠️ Saldo Estourado</div>'
+                    f'<div class="metric-value" style="color:#ef4444;">C$ {budget_left:.2f}</div></div>'
+                )
             else:
-                st.html(f'<div class="metric-card"><div class="metric-title">🏦 Sobra no Caixa</div><div class="metric-value">C$ {budget_left:.2f}</div></div>')
+                st.html(
+                    f'<div class="metric-card"><div class="metric-title">🏦 Sobra no Caixa</div>'
+                    f'<div class="metric-value">C$ {budget_left:.2f}</div></div>'
+                )
         with c4:
-            st.html(f'<div class="metric-card"><div class="metric-title">📋 Formação Tática</div><div class="metric-value">{chosen_formation}</div></div>')
+            st.html(
+                f'<div class="metric-card"><div class="metric-title">📋 Formação Tática</div>'
+                f'<div class="metric-value">{esc(chosen_formation)}</div></div>'
+            )
 
         if active_token and total_cost > patrimonio_real:
-            st.warning(f"⚠️ **Atenção ao Cofre:** O custo dos titulares (**C$ {total_cost:.2f}**) ultrapassa o patrimônio da sua conta Globo (**C$ {patrimonio_real:.2f}**). Ajuste o **Orçamento (C$)** na barra lateral e reotimize para que a compra seja aceita pelo Cartola FC.")
+            st.warning(
+                f"⚠️ **Atenção ao Cofre:** O custo dos titulares (**C$ {total_cost:.2f}**) ultrapassa o patrimônio da sua conta Globo "
+                f"(**C$ {patrimonio_real:.2f}**). Ajuste o orçamento e reotimize antes de enviar."
+            )
 
-        # Monitor Automático de Alterações de Última Hora (direto no Dashboard)
+        # Monitor Automático de Alterações de Última Hora
         current_team_payload = {
             "starters": selected_df.to_dict(orient="records"),
             "reserves": {
-                pos: (dict(r) if hasattr(r, "items") else {})
+                pos: (r.to_dict() if hasattr(r, "to_dict") else dict(r))
                 for pos, r in (reservas or {}).items()
+                if hasattr(r, "get")
             },
         }
         lineup_risks = check_lineup_risks(current_team_payload, mercado_data)
         if lineup_risks:
-            mercado_status = api.get_mercado_status()
             mins_left = minutes_until_close(mercado_status)
             tempo_badge = f" • ⏰ Mercado fecha em **{int(mins_left)} min**" if mins_left is not None else ""
             risk_lines = "\n".join(
@@ -554,118 +874,201 @@ def main():
                 f"{risk_lines}"
             )
             if st.button("🔄 Atualizar Mercado", key="btn_refresh_market_risk"):
-                st.cache_data.clear()
+                st.session_state["force_api_refresh"] = True
                 st.rerun()
 
-        # Banner de Ação Principal (Escalar no Cartola / Salvar)
-        st.markdown("")
-        banner_c1, banner_c2 = st.columns([2.8, 2.7])
-        with banner_c1:
-            super_sub_badge_txt = f" | ⭐ Reserva de Luxo: **{super_sub_name} ({super_sub_pos_chosen})**" if super_sub_name else ""
-            st.markdown(f"🛡️ **Time M1TOS EC • Rodada {rodada_num}** | Projeção: **{total_xp:.2f} pts** | Custo: **C$ {total_cost:.2f}** | Capitão: **👑 {capitao_nome}**{super_sub_badge_txt}")
-        with banner_c2:
-            act_b1, act_b2, act_b3 = st.columns(3)
-            with act_b1:
-                if st.button("💾 Salvar Oficial", use_container_width=True, key="btn_main_save_banner"):
-                    save_official_team(
-                        rodada=rodada_num,
-                        starters_df=selected_df,
-                        captain_id=int(capitao_row['ID']),
-                        reserves_dict=reservas,
-                        super_sub_pos=super_sub_pos_chosen or "Atacante"
-                    )
-                    st.success(f"✅ Time da Rodada {rodada_num} salvo como Oficial!")
-                    st.rerun()
-            with act_b2:
-                if st.button("🚀 Escalar na Globo", type="primary", use_container_width=True, key="btn_main_autoscale_banner"):
-                    valid_lineup, val_errors = validate_lineup_rules(selected_df, reservas)
-                    if not valid_lineup:
-                        for err in val_errors:
-                            st.error(f"❌ {err}")
+        # Barra Única de Comando
+        active_round_banner = official_round if app_mode == "oficial" else rodada_num
+        if has_draft_edits:
+            pill_html = '<span class="mode-pill mode-pill-draft">✏️ Rascunho Modificado (Não Salvo)</span>'
+        elif app_mode == "oficial":
+            pill_html = f'<span class="mode-pill mode-pill-official">🛡️ Time Oficial • R{esc(active_round_banner)}</span>'
+        else:
+            strat_lbl = config.get("strategies", {}).get(strategy_mode, {}).get("label", strategy_mode)
+            pill_html = f'<span class="mode-pill mode-pill-sim">🤖 Simulador • {esc(strat_lbl)}</span>'
+
+        super_sub_badge_txt = (
+            f" | ⭐ Reserva de Luxo: <b>{esc(super_sub_name)} ({esc(super_sub_pos_chosen)})</b>"
+            if super_sub_name
+            else ""
+        )
+        st.html(
+            f"""
+            <div class="command-bar">
+                <div style="margin-bottom:4px;">{pill_html}</div>
+                <div style="font-size:0.88rem;color:#e2e8f0;">
+                    🛡️ <b>{esc(team_name_disp)} • Rodada {esc(active_round_banner)}</b> |
+                    Projeção: <b>{total_xp:.2f} pts</b> |
+                    Custo: <b>C$ {total_cost:.2f}</b> |
+                    Capitão: <b>👑 {esc(capitao_nome)}</b>{super_sub_badge_txt}
+                </div>
+            </div>
+            """
+        )
+
+        act_b1, act_b2, act_b3 = st.columns(3)
+        with act_b1:
+            if st.button("💾 Salvar Oficial", use_container_width=True, key="btn_main_save_banner"):
+                saved_meta = save_official_team(
+                    rodada=active_round_banner,
+                    starters_df=selected_df,
+                    captain_id=captain_id,
+                    reserves_dict=reservas,
+                    super_sub_pos=super_sub_pos_chosen or "Atacante",
+                    formation=chosen_formation,
+                )
+                _clear_custom_edits()
+                msg = f"✅ Time da Rodada {active_round_banner} ({chosen_formation}) salvo!"
+                if not saved_meta.get("_saved_cloud") and saved_meta.get("_cloud_error") == "readonly":
+                    msg += " (Localmente; GSheets em leitura)"
+                st.session_state["last_action_notice"] = ("success", msg)
+                st.rerun()
+        with act_b2:
+            if st.button("🚀 Escalar na Globo", type="primary", use_container_width=True, key="btn_main_autoscale_banner"):
+                valid_lineup, val_errors = validate_lineup_rules(
+                    selected_df,
+                    reservas,
+                    formation_name=chosen_formation,
+                    formations_cfg=config.get("formations"),
+                    captain_id=captain_id,
+                    super_sub_id=super_sub_id,
+                    max_per_club=max_per_club,
+                )
+                if not valid_lineup:
+                    for err in val_errors:
+                        st.error(f"❌ {err}")
+                else:
+                    token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
+                    if not token_to_use:
+                        st.warning("⚠️ Conecte sua conta Globo na barra lateral para enviar a escalação.")
                     else:
                         with st.spinner("Enviando escalação diretamente para a Globo..."):
-                            token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
-                            if not token_to_use:
-                                st.warning("⚠️ Você precisa conectar sua conta Globo no menu lateral para enviar diretamente para a API.")
-                            else:
-                                success, resp_globo = api.save_time_to_globo(
-                                    token=token_to_use,
-                                    esquema_name=chosen_formation,
-                                    captain_id=int(capitao_row['ID']),
-                                    starters_ids=selected_df['ID'].tolist(),
-                                    reserves_dict=reservas,
-                                    super_sub_id=super_sub_id
-                                )
-                                handle_globo_escalacao_result(success, resp_globo, rodada_num, selected_df, capitao_row, reservas, super_sub_pos=super_sub_pos_chosen)
-            with act_b3:
-                if st.button("📥 Puxar da Globo", use_container_width=True, key="btn_main_sync_banner", help="Importa as alterações e escalação salvas no app do Cartola FC"):
-                    with st.spinner("📥 Sincronizando time direto da sua conta Globo..."):
-                        token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
-                        sync_ok, sync_msg = sync_team_from_globo(api, token_to_use, rodada_num, mercado_data, partidas_data, scorer)
-                        if sync_ok:
-                            st.success(f"✅ {sync_msg}")
-                            time.sleep(1.2)
-                            st.rerun()
-                        else:
-                            st.error(f"❌ {sync_msg}")
+                            success, resp_globo = api.save_time_to_globo(
+                                token=token_to_use,
+                                esquema_name=chosen_formation,
+                                captain_id=captain_id,
+                                starters_ids=selected_df["ID"].tolist(),
+                                reserves_dict=reservas,
+                                super_sub_id=super_sub_id,
+                            )
+                            handle_globo_escalacao_result(
+                                success,
+                                resp_globo,
+                                rodada_num,
+                                selected_df,
+                                capitao_row,
+                                reservas,
+                                super_sub_pos=super_sub_pos_chosen,
+                                formation=chosen_formation,
+                            )
+        with act_b3:
+            if st.button(
+                "📥 Puxar da Globo",
+                use_container_width=True,
+                key="btn_main_sync_banner",
+                help="Importa a escalação salva no app oficial do Cartola FC",
+            ):
+                token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
+                with st.spinner("📥 Sincronizando time direto da sua conta Globo..."):
+                    sync_ok, sync_msg = sync_team_from_globo(
+                        api,
+                        token_to_use,
+                        rodada_num,
+                        mercado_data,
+                        partidas_data,
+                        scorer,
+                        formations_cfg=config.get("formations"),
+                    )
+                    if sync_ok:
+                        st.cache_data.clear()
+                        st.session_state["last_action_notice"] = ("success", sync_msg)
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {sync_msg}")
 
-        # 2. Alternador de Visualização Expandido
-        tab_market, tab_consult, tab_cards, tab_live, tab_table, tab_comp, tab_backtest = st.tabs([
-            "🛒 Mercado & Tags",
-            "🔍 Consultor Tático",
-            "🏟️ Escalação Tática (Cards)",
-            "🔴 Parciais Ao Vivo",
-            "📊 Tabela Detalhada",
-            "📈 Comparativo de Formações",
-            "🧪 Backtesting & Calibração",
-        ])
+        # 5 Abas Enxutas abrindo direto em 'Meu Time'
+        tab_team, tab_consult, tab_market, tab_live, tab_lab = st.tabs(
+            [
+                "🏟️ Meu Time",
+                "🔍 Consultor Tático",
+                "🛒 Mercado",
+                "🔴 Parciais Ao Vivo",
+                "🧪 Estratégia & Backtest",
+            ]
+        )
+
+        with tab_team:
+            render_cards_tab(
+                df=df,
+                selected_df=selected_df,
+                reservas=reservas,
+                captain_id=captain_id,
+                super_sub_pos_chosen=super_sub_pos_chosen,
+                app_mode=app_mode,
+            )
+
+        with tab_consult:
+            render_consult_tab(
+                df=df,
+                selected_df=selected_df,
+                captain_id=captain_id,
+                rodada_num=active_round_banner,
+                budget=budget,
+                max_per_club=max_per_club,
+                app_mode=app_mode,
+                optimizer=optimizer,
+            )
 
         with tab_market:
             render_market_tab(df, selected_df, rodada_num, app_mode)
 
-        with tab_consult:
-            render_consult_tab(
-                df, selected_df, reservas, capitao_row, chosen_formation,
-                super_sub_id, super_sub_pos_chosen, rodada_num, budget, app_mode,
-                active_token, api, scorer, optimizer, mercado_data, partidas_data,
-            )
-
-        with tab_cards:
-            render_cards_tab(
-                df, selected_df, reservas, capitao_row, capitao_nome, chosen_formation,
-                super_sub_id, super_sub_pos_chosen, rodada_num, app_mode,
-                active_token, api, scorer, mercado_data, partidas_data,
-            )
-
         with tab_live:
             pontuados, best_res_pos = render_live_tab(
-                selected_df, reservas, capitao_nome, super_sub_pos_chosen,
-                rodada_num, official_round, app_mode, api,
+                selected_df=selected_df,
+                reservas=reservas,
+                captain_id=captain_id,
+                super_sub_pos_chosen=super_sub_pos_chosen,
+                rodada_num=rodada_num,
+                official_round=official_round,
+                app_mode=app_mode,
+                api=api,
+                partidas_data=partidas_data,
             )
 
-        with tab_table:
-            render_table_tab(selected_df, capitao_nome)
-
-        with tab_comp:
-            render_comparison_tab(
-                df, rodada_num, budget, max_per_club, chosen_formation,
-                all_formations_summary, optimizer,
+        with tab_lab:
+            lab_mode = st.radio(
+                "Ferramenta Estratégica:",
+                options=["comp", "backtest"],
+                format_func=lambda x: "📈 Comparativo das 7 Formações" if x == "comp" else "🧪 Backtesting & Calibração",
+                horizontal=True,
+                label_visibility="collapsed",
+                key="lab_subview_radio",
             )
+            if lab_mode == "comp":
+                render_comparison_tab(
+                    df=df,
+                    rodada_num=rodada_num,
+                    budget=budget,
+                    max_per_club=max_per_club,
+                    avoid_conflict=avoid_conflict,
+                    strategy_mode=strategy_mode,
+                    chosen_formation=chosen_formation,
+                    all_formations_summary=all_formations_summary,
+                    optimizer=optimizer,
+                )
+            else:
+                render_backtest_tab(config)
 
-        with tab_backtest:
-            render_backtest_tab(config)
-
-        # Relatório Unificado de Desempenho da Rodada (xP Projetado x Pontuação Real)
-        st.markdown("---")
-
+        # Relatório CSV da Rodada na Sidebar (identificação por ID)
         report_rows = []
         for _, p in selected_df.iterrows():
-            is_cap = (p['Nome'] == capitao_nome)
-            xp_exp = p['Media_Ajustada'] * 1.5 if is_cap else p['Media_Ajustada']
-            pinfo = pontuados.get(str(p.get('ID')))
+            p_id = int(p["ID"])
+            is_cap = p_id == captain_id
+            xp_exp = float(p["Media_Ajustada"]) * 1.5 if is_cap else float(p["Media_Ajustada"])
+            pinfo = pontuados.get(str(p_id)) if pontuados else None
 
             if pinfo is not None:
-                pts_b = float(pinfo.get('pontuacao', 0.0))
+                pts_b = float(pinfo.get("pontuacao", 0.0) or 0.0)
                 pts_r = pts_b * 1.5 if is_cap else pts_b
                 diff_pts = round(pts_r - xp_exp, 2)
                 if diff_pts > 0.5:
@@ -674,77 +1077,87 @@ def main():
                     status_perf = "❄️ Ficou Abaixo"
                 else:
                     status_perf = "🎯 Na Meta"
-                scouts_d = ", ".join([f"{k}:{v}" for k, v in (pinfo.get('scout') or {}).items()])
+                scouts_d = ", ".join([f"{k}:{v}" for k, v in (pinfo.get("scout") or {}).items()])
             else:
                 pts_r = None
                 diff_pts = None
                 status_perf = "⏳ Aguardando Jogo"
                 scouts_d = "-"
 
-            report_rows.append({
-                "Tipo": "Titular",
-                "Posição": p['Posicao'],
-                "Jogador": f"👑 {p['Nome']} [C]" if is_cap else p['Nome'],
-                "Clube": p['Clube'],
-                "Preço (C$)": round(p['Preco'], 2),
-                "xP Projetado": round(xp_exp, 2),
-                "Pontos Reais": round(pts_r, 2) if pts_r is not None else "",
-                "Saldo (Real - xP)": diff_pts if diff_pts is not None else "",
-                "Desempenho": status_perf,
-                "Scouts na Rodada": scouts_d
-            })
+            report_rows.append(
+                {
+                    "Tipo": "Titular",
+                    "Posição": p["Posicao"],
+                    "Jogador": f"👑 {p['Nome']} [C]" if is_cap else p["Nome"],
+                    "Clube": p["Clube"],
+                    "Preço (C$)": round(float(p["Preco"]), 2),
+                    "xP Projetado": round(xp_exp, 2),
+                    "Pontos Reais": round(pts_r, 2) if pts_r is not None else "",
+                    "Saldo (Real - xP)": diff_pts if diff_pts is not None else "",
+                    "Desempenho": status_perf,
+                    "Scouts na Rodada": scouts_d,
+                }
+            )
 
         if reservas:
             for pos, r in reservas.items():
-                is_super = (pos == best_res_pos)
-                xp_exp = r.get('Media_Ajustada', 0.0)
-                rpinfo = pontuados.get(str(r.get('ID')))
+                if not hasattr(r, "get"):
+                    continue
+                is_super = pos == best_res_pos
+                xp_exp = float(r.get("Media_Ajustada", 0.0) or 0.0)
+                rpinfo = pontuados.get(str(int(r["ID"]))) if pontuados else None
 
                 if rpinfo is not None:
-                    pts_r = float(rpinfo.get('pontuacao', 0.0))
+                    pts_r = float(rpinfo.get("pontuacao", 0.0) or 0.0)
                     diff_pts = round(pts_r - xp_exp, 2)
-                    status_perf = "🔥 Superou xP" if diff_pts > 0.5 else ("❄️ Ficou Abaixo" if diff_pts < -0.5 else "🎯 Na Meta")
-                    scouts_d = ", ".join([f"{k}:{v}" for k, v in (rpinfo.get('scout') or {}).items()])
+                    status_perf = (
+                        "🔥 Superou xP"
+                        if diff_pts > 0.5
+                        else ("❄️ Ficou Abaixo" if diff_pts < -0.5 else "🎯 Na Meta")
+                    )
+                    scouts_d = ", ".join([f"{k}:{v}" for k, v in (rpinfo.get("scout") or {}).items()])
                 else:
                     pts_r = None
                     diff_pts = None
                     status_perf = "⏳ Aguardando Jogo"
                     scouts_d = "-"
 
-                nome_res_disp = f"⭐ {r['Nome']} [Reserva Luxo]" if is_super else r['Nome']
-                report_rows.append({
-                    "Tipo": "Reserva",
-                    "Posição": r['Posicao'],
-                    "Jogador": nome_res_disp,
-                    "Clube": r['Clube'],
-                    "Preço (C$)": round(r['Preco'], 2),
-                    "xP Projetado": round(xp_exp, 2),
-                    "Pontos Reais": round(pts_r, 2) if pts_r is not None else "",
-                    "Saldo (Real - xP)": diff_pts if diff_pts is not None else "",
-                    "Desempenho": status_perf,
-                    "Scouts na Rodada": scouts_d
-                })
+                nome_res_disp = f"⭐ {r['Nome']} [Reserva Luxo]" if is_super else r["Nome"]
+                report_rows.append(
+                    {
+                        "Tipo": "Reserva",
+                        "Posição": r["Posicao"],
+                        "Jogador": nome_res_disp,
+                        "Clube": r["Clube"],
+                        "Preço (C$)": round(float(r["Preco"]), 2),
+                        "xP Projetado": round(xp_exp, 2),
+                        "Pontos Reais": round(pts_r, 2) if pts_r is not None else "",
+                        "Saldo (Real - xP)": diff_pts if diff_pts is not None else "",
+                        "Desempenho": status_perf,
+                        "Scouts na Rodada": scouts_d,
+                    }
+                )
 
         report_df = pd.DataFrame(report_rows)
-        csv_report_data = report_df.to_csv(index=False).encode('utf-8-sig')
+        csv_report_data = report_df.to_csv(index=False).encode("utf-8-sig")
 
-        # Renderizar Botão na Sidebar
         with export_sidebar_placeholder.container():
-            st.html('<div class="sidebar-section">📊 EXPORTAR RELATÓRIO</div>')
             st.download_button(
                 label="📥 Baixar Relatório (xP x Real)",
                 data=csv_report_data,
-                file_name=f"Relatorio_Desempenho_Rodada_{rodada_num}_M1TOS_EC.csv",
+                file_name=f"Relatorio_Desempenho_Rodada_{active_round_banner}_M1TOS_EC.csv",
                 mime="text/csv",
                 type="secondary",
-                use_container_width=True
+                use_container_width=True,
             )
 
-    except Exception as e:
-        st.error(f"Ocorreu um erro ao processar os dados: {e}")
-        import traceback
-        st.code(traceback.format_exc())
+    except Exception:
+        logger.exception("Erro no processamento principal do Cartola Bot")
+        st.error(
+            "❌ Ocorreu um erro interno ao processar os dados da rodada. "
+            "Tente clicar em **🔄 Atualizar Mercado & Conta** na barra lateral."
+        )
+
 
 if __name__ == "__main__":
     main()
-

@@ -1,0 +1,274 @@
+"""Módulo central de segurança: autenticação, criptografia, anti-XSS e validação de arquivos."""
+
+from __future__ import annotations
+
+import base64
+import hmac
+import html
+import json
+import os
+import time
+from urllib.parse import urlparse
+
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+MAX_BACKUP_BYTES = 512 * 1024
+ENC_PREFIX = "enc:v1:"
+_PBKDF2_SALT = b"cartola-bot-v1-salt"
+
+
+def esc(val: object) -> str:
+    """Escapa strings dinâmicas para inserção segura em HTML."""
+    if val is None:
+        return ""
+    return html.escape(str(val), quote=True)
+
+
+def safe_url(url: object, fallback: str = "") -> str:
+    """Valida esquema HTTP/HTTPS de URLs externas antes de renderizar em tags HTML."""
+    raw = str(url or "").strip()
+    if raw:
+        parsed = urlparse(raw)
+        if parsed.scheme in ("https", "http") and parsed.netloc:
+            return html.escape(raw, quote=True)
+    return html.escape(fallback, quote=True)
+
+
+def clean_bearer_token(token: str | None) -> tuple[str, str]:
+    """Normaliza o token devolvendo (header_com_bearer, raw_token_sem_bearer)."""
+    if not token:
+        return "", ""
+    raw = str(token).strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    if not raw:
+        return "", ""
+    return f"Bearer {raw}", raw
+
+
+def is_streamlit_runtime_active() -> bool:
+    """Indica se o código está sendo executado dentro de uma sessão Streamlit ativa."""
+    try:
+        import streamlit as st
+
+        if hasattr(st, "runtime") and hasattr(st.runtime, "exists"):
+            return bool(st.runtime.exists())
+    except Exception:
+        pass
+    return False
+
+
+def _read_secret_or_env(secret_key: str, env_key: str) -> str:
+    """Lê configuração prioritariamente de st.secrets e faz fallback para variável de ambiente."""
+    try:
+        import streamlit as st
+
+        if hasattr(st, "secrets"):
+            val = st.secrets.get(secret_key, "")
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    except Exception:
+        pass
+    return os.environ.get(env_key, "").strip()
+
+
+def _get_fernet(secret_seed: str | None = None) -> Fernet | None:
+    """Constrói instância Fernet a partir de fernet_key ou deriva de app_password."""
+    explicit_key = _read_secret_or_env("fernet_key", "CARTOLA_FERNET_KEY")
+    if explicit_key and not secret_seed:
+        try:
+            return Fernet(explicit_key.encode("utf-8"))
+        except Exception:
+            pass
+
+    seed = (secret_seed or "").strip() or _read_secret_or_env("app_password", "CARTOLA_APP_PASSWORD")
+    if not seed:
+        return None
+
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=_PBKDF2_SALT,
+        iterations=200_000,
+    )
+    derived = base64.urlsafe_b64encode(kdf.derive(seed.encode("utf-8")))
+    return Fernet(derived)
+
+
+def encrypt_secret(plaintext: str | None, secret_seed: str | None = None) -> str:
+    """Criptografa um segredo com Fernet; exige chave configurada para não salvar texto puro."""
+    if not plaintext:
+        return ""
+    text = str(plaintext).strip()
+    if not text:
+        return ""
+    if text.startswith(ENC_PREFIX):
+        return text
+
+    fernet = _get_fernet(secret_seed=secret_seed)
+    if fernet is None:
+        raise ValueError("Nenhuma chave (fernet_key ou app_password) disponível para criptografar segredo.")
+
+    token_bytes = fernet.encrypt(text.encode("utf-8"))
+    return f"{ENC_PREFIX}{token_bytes.decode('ascii')}"
+
+
+def decrypt_secret(value: str | None, secret_seed: str | None = None) -> str:
+    """Descriptografa valores 'enc:v1:...'; retorna strings legadas não criptografadas para migração."""
+    if not value:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if not text.startswith(ENC_PREFIX):
+        return text
+
+    fernet = _get_fernet(secret_seed=secret_seed)
+    if fernet is None:
+        return ""
+
+    payload = text[len(ENC_PREFIX) :].encode("ascii")
+    try:
+        return fernet.decrypt(payload).decode("utf-8")
+    except (InvalidToken, ValueError):
+        return ""
+
+
+def validate_backup_payload(raw_bytes: bytes, historico_dir: str = "data/historico") -> tuple[int, dict, str]:
+    """
+    Valida payload JSON de restauração de escalação contra limites de tamanho,
+    schema esperado e Path Traversal.
+    """
+    if not raw_bytes:
+        raise ValueError("Arquivo de backup vazio.")
+    if len(raw_bytes) > MAX_BACKUP_BYTES:
+        raise ValueError("Arquivo de backup excede o limite máximo de 512 KB.")
+
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"JSON inválido: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("Estrutura JSON inválida: esperado um objeto raiz.")
+
+    raw_rodada = data.get("rodada")
+    if isinstance(raw_rodada, bool) or raw_rodada is None:
+        raise ValueError("Campo 'rodada' ausente ou inválido.")
+    try:
+        rodada = int(raw_rodada)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Campo 'rodada' deve ser um número inteiro.") from exc
+
+    if not (1 <= rodada <= 38):
+        raise ValueError("Número da rodada deve estar entre 1 e 38.")
+
+    starters = data.get("starters")
+    starters_ids = data.get("starters_ids")
+    has_valid_starters = (
+        isinstance(starters, list) and len(starters) > 0 and all(isinstance(item, dict) for item in starters)
+    )
+    has_valid_ids = (
+        isinstance(starters_ids, list)
+        and len(starters_ids) > 0
+        and all(isinstance(x, int) and not isinstance(x, bool) for x in starters_ids)
+    )
+    if not has_valid_starters and not has_valid_ids:
+        raise ValueError("Backup inválido: deve conter 'starters' ou 'starters_ids' válidos.")
+
+    data["rodada"] = rodada
+
+    base_real = os.path.realpath(historico_dir)
+    target_path = os.path.realpath(os.path.join(base_real, f"rodada_{rodada}.json"))
+    if not target_path.startswith(base_real + os.sep):
+        raise ValueError("Caminho de destino inválido (bloqueio de segurança).")
+
+    return rodada, data, target_path
+
+
+def get_configured_app_password() -> str:
+    """Obtém a senha mestra do painel via st.secrets ou variável de ambiente."""
+    return _read_secret_or_env("app_password", "CARTOLA_APP_PASSWORD")
+
+
+def require_app_auth() -> bool:
+    """
+    Gate de autenticação fail-closed para proteger o painel online no Streamlit.
+    Retorna True somente quando o usuário digitou a senha mestra válida.
+    """
+    import streamlit as st
+
+    configured_pwd = get_configured_app_password()
+    if not configured_pwd:
+        st.html(
+            """
+            <div class="auth-gate-box" style="border-color:#ef4444;">
+                <div style="font-size:2.8rem; margin-bottom:8px;">🔒</div>
+                <h2 style="margin:0; color:#f8fafc;">Painel Bloqueado por Segurança</h2>
+                <p style="color:#cbd5e1; font-size:0.92rem; margin-top:10px;">
+                    Nenhuma <code>app_password</code> foi configurada. Para impedir exposição da sua conta Globo online,
+                    o acesso permanece bloqueado em modo <b>fail-closed</b>.
+                </p>
+            </div>
+            """
+        )
+        col_l, col_m, col_r = st.columns([1, 2.2, 1])
+        with col_m:
+            st.error("⚠️ Configure `app_password` antes de liberar o painel.")
+            st.code('app_password = "SUA_SENHA_FORTE_AQUI"', language="toml")
+            st.caption(
+                "No Streamlit Cloud: **Manage app → Settings → Secrets**. "
+                "Localmente: adicione em `.streamlit/secrets.toml` ou exporte `CARTOLA_APP_PASSWORD`."
+            )
+        return False
+
+    if st.session_state.get("app_authenticated") is True:
+        return True
+
+    st.html(
+        """
+        <div class="auth-gate-box">
+            <div style="font-size:3rem; margin-bottom:8px;">🛡️⚽</div>
+            <h1 style="font-size:1.7rem; font-weight:800; color:#f8fafc; margin:0;">M1TOS EC • Acesso Protegido</h1>
+            <p style="color:#94a3b8; font-size:0.92rem; margin-top:8px;">
+                Digite a Senha Mestra do seu painel para liberar a sessão, escalação na Globo e histórico.
+            </p>
+        </div>
+        """
+    )
+
+    now = time.time()
+    lock_until = float(st.session_state.get("auth_lock_until", 0.0) or 0.0)
+    failed_count = int(st.session_state.get("failed_auth_count", 0) or 0)
+
+    col_l, col_m, col_r = st.columns([1, 1.8, 1])
+    with col_m:
+        if now < lock_until:
+            wait_sec = max(1, int(lock_until - now))
+            st.error(f"⏳ Muitas tentativas incorretas. Aguarde {wait_sec}s antes de tentar novamente.")
+            if st.button("🔄 Verificar Desbloqueio", use_container_width=True, key="btn_check_auth_unlock"):
+                st.rerun()
+            return False
+
+        with st.form("app_master_auth_form", clear_on_submit=True):
+            typed_pwd = st.text_input("🔐 Senha Mestra:", type="password", placeholder="Digite sua senha...")
+            submitted = st.form_submit_button("🔓 Desbloquear Painel", type="primary", use_container_width=True)
+
+        if submitted:
+            if typed_pwd and hmac.compare_digest(typed_pwd.encode("utf-8"), configured_pwd.encode("utf-8")):
+                st.session_state["app_authenticated"] = True
+                st.session_state["failed_auth_count"] = 0
+                st.session_state["auth_lock_until"] = 0.0
+                st.rerun()
+            else:
+                failed_count += 1
+                st.session_state["failed_auth_count"] = failed_count
+                if failed_count % 5 == 0:
+                    st.session_state["auth_lock_until"] = time.time() + 15.0
+                    st.error("❌ Senha incorreta. Bloqueio temporário de 15s ativado.")
+                else:
+                    st.error("❌ Senha incorreta.")
+
+    return False
