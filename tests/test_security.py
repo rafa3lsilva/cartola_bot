@@ -1,14 +1,21 @@
+import base64
+import json
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from cartola_bot.api import CartolaAPI
+from cartola_bot.auth_manager import AuthManager
 from cartola_bot.security import (
     _find_secret_recursive,
     clean_bearer_token,
+    decode_jwt_claims,
     decrypt_secret,
     encrypt_secret,
     esc,
+    extract_glbid_from_token,
+    get_jwt_remaining_seconds,
     safe_url,
     validate_backup_payload,
 )
@@ -119,3 +126,56 @@ def test_find_secret_recursive_supports_root_uppercase_and_nested_toml():
     }
     assert _find_secret_recursive(nested, "app_password") == "nested-password"
     assert _find_secret_recursive({"connections": {"gsheets": {"spreadsheet": "url"}}}, "app_password") == ""
+
+
+def _make_fake_jwt(claims: dict) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').decode("ascii").rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).decode("ascii").rstrip("=")
+    return f"{header}.{body}.sig"
+
+
+def test_jwt_claims_ttl_glbid_and_parse_token_input():
+    now = int(time.time())
+    jwt_tok = _make_fake_jwt({"exp": now + 1800, "glbid": "SHORT_GLBID_123"})
+
+    claims = decode_jwt_claims(f"Bearer {jwt_tok}")
+    assert claims["glbid"] == "SHORT_GLBID_123"
+    assert extract_glbid_from_token(f"Bearer {jwt_tok}") == "SHORT_GLBID_123"
+    rem = get_jwt_remaining_seconds(jwt_tok, now_ts=now)
+    assert rem == 1800
+
+    json_payload = json.dumps({"access_token": jwt_tok, "refresh_token": "REF_999"})
+    auth_h, glbid, ref = AuthManager.parse_token_input(json_payload)
+    assert auth_h == f"Bearer {jwt_tok}"
+    assert glbid == "SHORT_GLBID_123"
+    assert ref == "REF_999"
+
+
+def test_ensure_fresh_session_discards_expired_and_auto_refreshes():
+    now = int(time.time())
+    expired_jwt = _make_fake_jwt({"exp": now - 120, "glbid": "OLD_GLB"})
+    fresh_jwt = _make_fake_jwt({"exp": now + 3600, "glbid": "NEW_GLB"})
+
+    # 1. Expirado sem refresh_token é descartado
+    assert AuthManager.ensure_fresh_session({"token": f"Bearer {expired_jwt}"}) is None
+
+    # 2. Expirado com refresh_token renova automaticamente via goidc.globo.com
+    mock_post_resp = MagicMock(status_code=200)
+    mock_post_resp.json.return_value = {"access_token": fresh_jwt, "refresh_token": "ROTATED_REF"}
+    mock_get_resp = MagicMock(status_code=200)
+    mock_get_resp.json.return_value = {"time": {"nome": "M1TOS EC", "patrimonio": 150.0}}
+
+    with (
+        patch("cartola_bot.auth_manager.requests.post", return_value=mock_post_resp),
+        patch("cartola_bot.auth_manager.requests.get", return_value=mock_get_resp),
+        patch("cartola_bot.auth_manager.AuthManager.save_session", return_value=(True, False, None)),
+    ):
+        renewed = AuthManager.ensure_fresh_session(
+            {"token": f"Bearer {expired_jwt}", "refresh_token": "OLD_REF"}
+        )
+
+    assert renewed is not None
+    assert renewed["token"] == f"Bearer {fresh_jwt}"
+    assert renewed["glbid"] == "NEW_GLB"
+    assert renewed["refresh_token"] == "ROTATED_REF"
+    assert renewed["patrimonio"] == 150.0

@@ -48,6 +48,46 @@ def clean_bearer_token(token: str | None) -> tuple[str, str]:
     return f"Bearer {raw}", raw
 
 
+def decode_jwt_claims(token: str | None) -> dict:
+    """Decodifica o payload JSON de um JWT (sem verificar assinatura externa) com segurança."""
+    _, raw = clean_bearer_token(token)
+    if not raw:
+        return {}
+    parts = raw.split(".")
+    if len(parts) != 3:
+        return {}
+    try:
+        padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        claims = json.loads(decoded.decode("utf-8"))
+        return claims if isinstance(claims, dict) else {}
+    except Exception:
+        return {}
+
+
+def get_jwt_remaining_seconds(token: str | None, now_ts: float | None = None) -> int | None:
+    """Retorna segundos restantes até `exp` do JWT, ou None se não for um JWT com `exp`."""
+    claims = decode_jwt_claims(token)
+    exp = claims.get("exp")
+    if exp is None:
+        return None
+    try:
+        current_ts = float(now_ts) if now_ts is not None else time.time()
+        return int(float(exp) - current_ts)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_glbid_from_token(token: str | None) -> str:
+    """Extrai o claim `glbid` curto de dentro do JWT da Globo quando presente, ou retorna o token limpo."""
+    claims = decode_jwt_claims(token)
+    glbid_claim = claims.get("glbid")
+    if glbid_claim and str(glbid_claim).strip():
+        return str(glbid_claim).strip()
+    _, raw = clean_bearer_token(token)
+    return raw
+
+
 def is_streamlit_runtime_active() -> bool:
     """Indica se o código está sendo executado dentro de uma sessão Streamlit ativa."""
     try:

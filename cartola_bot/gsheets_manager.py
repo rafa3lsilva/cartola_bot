@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from cartola_bot.security import clean_bearer_token, decrypt_secret, encrypt_secret
+from cartola_bot.security import clean_bearer_token, decrypt_secret, encrypt_secret, extract_glbid_from_token
 
 logger = logging.getLogger(__name__)
 
@@ -326,13 +326,19 @@ def load_auth_session():
                 row_migrated["token"] = raw_or_bearer
                 save_auth_session(row_migrated)
 
-        auth_header, raw_token = clean_bearer_token(raw_or_bearer)
+        auth_header, _ = clean_bearer_token(raw_or_bearer)
         if not auth_header:
             return None
 
+        enc_refresh = row.get("encrypted_refresh_token")
+        refresh_token = ""
+        if enc_refresh and pd.notna(enc_refresh):
+            refresh_token = decrypt_secret(str(enc_refresh))
+
         return {
             "token": auth_header,
-            "glbid": raw_token,
+            "glbid": extract_glbid_from_token(auth_header),
+            "refresh_token": refresh_token,
             "authenticated_at": str(row.get("authenticated_at", "") or ""),
             "team_name": str(row.get("team_name", "M1TOS EC") or "M1TOS EC"),
             "patrimonio": float(row.get("patrimonio", 136.94) or 136.94),
@@ -359,12 +365,15 @@ def save_auth_session(session_dict):
 
     try:
         encrypted_token = encrypt_secret(auth_header)
+        raw_refresh = str(session_dict.get("refresh_token", "") or "").strip()
+        encrypted_refresh = encrypt_secret(raw_refresh) if raw_refresh else ""
     except ValueError as exc:
         logger.warning("Sem chave para criptografar sessão na nuvem: %s", exc)
         return False, "no_encryption_key"
 
     safe_row = {
         "encrypted_token": encrypted_token,
+        "encrypted_refresh_token": encrypted_refresh,
         "authenticated_at": session_dict.get("authenticated_at", datetime.now().isoformat()),
         "team_name": session_dict.get("team_name", "M1TOS EC"),
         "patrimonio": float(session_dict.get("patrimonio", 136.94) or 136.94),
@@ -393,7 +402,13 @@ def clear_auth_session():
             conn = get_gsheets_connection()
             if conn:
                 empty_df = pd.DataFrame(
-                    columns=["encrypted_token", "authenticated_at", "team_name", "patrimonio"]
+                    columns=[
+                        "encrypted_token",
+                        "encrypted_refresh_token",
+                        "authenticated_at",
+                        "team_name",
+                        "patrimonio",
+                    ]
                 )
                 conn.update(worksheet="sessao_cartola", data=empty_df)
         except Exception as exc:

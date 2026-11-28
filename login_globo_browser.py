@@ -18,7 +18,7 @@ if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
 from cartola_bot.auth_manager import SESSION_FILE, AuthManager  # noqa: E402
-from cartola_bot.security import clean_bearer_token  # noqa: E402
+from cartola_bot.security import clean_bearer_token, extract_glbid_from_token  # noqa: E402
 
 
 def find_system_chrome():
@@ -48,6 +48,7 @@ def login_with_browser():
     print("=" * 65 + "\n")
 
     captured_token = None
+    captured_refresh_token = ""
     user_email = os.environ.get("CARTOLA_USER_EMAIL", "").strip()
 
     with sync_playwright() as p:
@@ -74,12 +75,26 @@ def login_with_browser():
             for k in ["authorization", "x-glb-token"]:
                 val = h.get(k, "")
                 if val and "Bearer ey" in val:
-                    # Token JWT oficial da API do Cartola
                     if len(val) > 120 and ("api.cartola" in request.url or "cartolafc" in request.url):
                         captured_token = val
                         print("🎯 TOKEN DO CARTOLA FC CAPTURADO!")
 
+        def on_response(response):
+            nonlocal captured_token, captured_refresh_token
+            if "openid-connect/token" in response.url and response.status == 200:
+                try:
+                    data = response.json()
+                    if isinstance(data, dict):
+                        if data.get("refresh_token"):
+                            captured_refresh_token = str(data["refresh_token"]).strip()
+                        if data.get("access_token") and not captured_token:
+                            captured_token = f"Bearer {data['access_token']}"
+                            print("🔄 TOKEN + REFRESH TOKEN CAPTURADOS!")
+                except Exception:
+                    pass
+
         page.on("request", on_request)
+        page.on("response", on_response)
 
         # Abre diretamente o Cartola FC
         page.goto("https://ge.globo.com/cartola/")
@@ -99,10 +114,11 @@ def login_with_browser():
             return False
 
         clean_token, raw_token = clean_bearer_token(captured_token)
+        glbid_val = extract_glbid_from_token(clean_token) or raw_token
         print("\n🎉 SUCESSO! Token oficial do Cartola autenticado!")
 
         print("📡 Validando credencial com os servidores do Cartola FC...")
-        valid, team_info = AuthManager.validate_token(clean_token)
+        valid, team_info = AuthManager.validate_token(clean_token, glbid=glbid_val)
         if not valid:
             print("⚠️ Aviso: não foi possível validar imediatamente com /auth/time/info.")
 
@@ -112,7 +128,8 @@ def login_with_browser():
         session_data = {
             "email": user_email,
             "token": clean_token,
-            "glbid": raw_token,
+            "glbid": glbid_val,
+            "refresh_token": captured_refresh_token,
             "authenticated_at": datetime.now().isoformat(),
             "team_name": team_name,
             "nome_cartola": team_info.get("nome_cartola", "") if team_info else "",

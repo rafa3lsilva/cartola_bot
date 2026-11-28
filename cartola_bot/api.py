@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 import requests
 
-from cartola_bot.security import clean_bearer_token
+from cartola_bot.security import clean_bearer_token, extract_glbid_from_token
 
 logger = logging.getLogger(__name__)
 
@@ -150,13 +150,14 @@ class CartolaAPI:
         auth_header, raw_token = clean_bearer_token(token)
         if not raw_token:
             return None
+        glbid_val = extract_glbid_from_token(raw_token)
 
         url = "https://api.cartola.globo.com/auth/time"
         headers = dict(self.headers)
-        headers["X-GLB-Token"] = raw_token
+        headers["X-GLB-Token"] = glbid_val
         headers["Authorization"] = auth_header
         try:
-            response = requests.get(url, headers=headers, cookies={"GLBID": raw_token}, timeout=6)
+            response = requests.get(url, headers=headers, cookies={"GLBID": glbid_val}, timeout=6)
             if response.status_code == 200:
                 return response.json()
             return None
@@ -254,14 +255,15 @@ class CartolaAPI:
                 payload["reserva_luxo"] = sub_id_int
                 payload["reserva_luxo_id"] = sub_id_int
 
+        glbid_val = extract_glbid_from_token(raw_token)
         url = "https://api.cartola.globo.com/auth/time/salvar"
         headers = dict(self.headers)
         headers["Content-Type"] = "application/json"
-        headers["X-GLB-Token"] = raw_token
+        headers["X-GLB-Token"] = glbid_val
         headers["Authorization"] = auth_header
 
         try:
-            response = requests.post(url, json=payload, headers=headers, cookies={"GLBID": raw_token}, timeout=10)
+            response = requests.post(url, json=payload, headers=headers, cookies={"GLBID": glbid_val}, timeout=10)
             if response.status_code in [200, 201]:
                 return True, response.json()
             return False, response.text

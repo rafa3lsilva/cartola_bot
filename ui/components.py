@@ -8,7 +8,7 @@ import streamlit as st
 from cartola_bot.auth_manager import AuthManager
 from cartola_bot.gsheets_manager import save_official_team
 from cartola_bot.lineup_service import order_defensive_line, sync_team_from_globo
-from cartola_bot.security import clean_bearer_token, esc, safe_url
+from cartola_bot.security import esc, get_jwt_remaining_seconds, safe_url
 
 DEFAULT_SILHOUETTE = "https://s3.glbimg.com/v1/AUTH_58d78b787ec34892b5aaa0c7a146155f/clubes_2026/silhuetas/generica.png"
 
@@ -638,12 +638,14 @@ def handle_globo_escalacao_result(
         st.rerun()
     else:
         if "Expired" in str(resp_globo) or "não autorizado" in str(resp_globo) or "401" in str(resp_globo):
-            st.error("❌ **Token da Globo Expirado:** A Globo invalida os tokens de autenticação a cada 60 minutos.")
+            st.error("❌ **Token da Globo Expirado:** O JWT do GloboID dura 60 min a partir da emissão no navegador.")
             st.info(
-                "💡 **Como renovar em 10 segundos:**\n"
-                "1. No navegador, acesse o Cartola e aperte **F12** -> aba **Rede**\n"
-                "2. Copie o valor do cabeçalho **`Authorization`** (`Bearer eyJ...`)\n"
-                "3. Cole no menu lateral em **'🔑 Renovar Token Globo'** e clique em **Atualizar Token**!"
+                "💡 **Por que às vezes parece durar menos?** Se você copiou o `Authorization: Bearer ...` de uma aba do Cartola "
+                "que já estava aberta há 45 minutos, o token já tinha apenas ~15 min restantes de validade.\n\n"
+                "**Como renovar (ou habilitar Auto-Refresh):**\n"
+                "1. No site do Cartola (`ge.globo.com/cartola`), aperte **F12 → Rede/Network** e dê **F5**.\n"
+                "2. Para renovar rápido (até 60 min): copie o header **`Authorization`** (`Bearer eyJ...`) da requisição **`time`**.\n"
+                "3. Para **Auto-Refresh contínuo**: se aparecer a requisição **`token`** (`openid-connect/token`), copie a aba **Resposta (JSON)** completa e cole no menu lateral em **'🔑 Renovar Token da Globo'**!"
             )
         elif "cofre" in str(resp_globo).lower():
             team_cost = selected_df["Preco"].sum() if ("Preco" in selected_df.columns) else 0.0
@@ -676,11 +678,11 @@ def render_login_screen():
             st.markdown("### 🔑 Conexão via Token do Cartola FC")
 
             token_input = st.text_area(
-                "Cole seu Bearer Token do Cartola FC:",
-                placeholder="Exemplo: Bearer eyJhbGciOiJSUzI1NiIs...",
+                "Cole seu Bearer Token (ou JSON completo da rota `token` para Auto-Refresh):",
+                placeholder='Bearer eyJhbGci...  ou  {"access_token": "...", "refresh_token": "..."}',
                 height=110,
                 key="gateway_token_input",
-                help="Cole o token Bearer ou JWT oficial da sua conta do Cartola FC.",
+                help="Cole o token Bearer/JWT oficial ou o JSON de resposta da requisição `token` do DevTools.",
             )
             remember_session = st.checkbox(
                 "💾 Salvar sessão criptografada (Google Sheets)",
@@ -689,19 +691,39 @@ def render_login_screen():
             )
 
             if st.button("🚀 CONECTAR MEU TIME", type="primary", use_container_width=True, key="gateway_btn_do_token"):
-                auth_header, raw_tok = clean_bearer_token(token_input)
+                auth_header, glbid_val, refresh_tok = AuthManager.parse_token_input(token_input)
+                rem_sec = get_jwt_remaining_seconds(auth_header)
                 if not auth_header:
-                    st.warning("⚠️ Cole o seu Bearer Token no campo acima para continuar.")
+                    st.warning("⚠️ Cole o seu Bearer Token (ou JSON do OIDC) no campo acima para continuar.")
+                elif rem_sec is not None and rem_sec <= 0 and not refresh_tok:
+                    st.error(
+                        f"❌ Este token já está expirado há {max(1, abs(rem_sec) // 60)} min. "
+                        "Dê **F5** na página do Cartola e copie o `Authorization` novo."
+                    )
                 else:
                     with st.spinner("Validando token com a API do Cartola FC..."):
-                        valid, team_info = AuthManager.validate_token(auth_header)
+                        sess_candidate = {
+                            "email": "usuario@cartola.pro",
+                            "token": auth_header,
+                            "glbid": glbid_val,
+                            "refresh_token": refresh_tok,
+                            "authenticated_at": datetime.now().isoformat(),
+                        }
+                        fresh = AuthManager.ensure_fresh_session(sess_candidate)
+                        if fresh:
+                            auth_header = fresh["token"]
+                            glbid_val = fresh.get("glbid", glbid_val)
+                            refresh_tok = fresh.get("refresh_token", refresh_tok)
+
+                        valid, team_info = AuthManager.validate_token(auth_header, glbid=glbid_val)
                         if valid:
                             team_name = team_info.get("nome", "M1TOS EC") if team_info else "M1TOS EC"
                             patrimonio = float(team_info.get("patrimonio", 136.94)) if team_info else 136.94
                             sess = {
                                 "email": "usuario@cartola.pro",
                                 "token": auth_header,
-                                "glbid": raw_tok,
+                                "glbid": glbid_val,
+                                "refresh_token": refresh_tok,
                                 "authenticated_at": datetime.now().isoformat(),
                                 "team_name": team_name,
                                 "nome_cartola": team_info.get("nome_cartola", "") if team_info else "",
@@ -714,24 +736,24 @@ def render_login_screen():
                             st.session_state["cartola_token"] = auth_header
                             st.session_state["guest_mode"] = False
                             st.session_state["logged_out"] = False
-                            st.toast(f"🎉 Conectado ao time {team_name}!", icon="✅")
+                            rem_final = get_jwt_remaining_seconds(auth_header)
+                            ttl_info = f" ({rem_final // 60} min restantes)" if rem_final and rem_final > 0 else ""
+                            st.toast(f"🎉 Conectado ao time {team_name}{ttl_info}!", icon="✅")
                             if remember_session and not saved_cloud and cloud_err == "readonly":
                                 st.toast("Token mantido na sessão atual (Google Sheets em modo leitura).", icon="ℹ️")
                             st.rerun()
                         else:
                             st.error(
-                                "❌ Token inválido ou expirado. Verifique se copiou o token completo que começa com 'Bearer eyJ...' ou 'eyJ...'"
+                                "❌ Token inválido ou expirado. Dê **F5** no site do Cartola para gerar um novo token."
                             )
 
-            with st.expander("📖 Tutorial Rápido: Como pegar o seu Token em 20 segundos", expanded=False):
+            with st.expander("📖 Tutorial Rápido: Como pegar Token novo (ou Auto-Refresh)", expanded=False):
                 st.markdown(
                     """
-                1. No seu computador, abra o site do Cartola: **[ge.globo.com/cartola](https://ge.globo.com/cartola/)**
-                2. Verifique se o seu time já está aberto e logado na tela.
-                3. Pressione **`F12`** -> aba **Rede / Network**.
-                4. Filtre por **`time`** e pressione **`F5`**.
-                5. Clique em **`info`** ou **`time`** -> **Request Headers**.
-                6. Copie todo o valor de **`Authorization:`** (`Bearer ey...`) e cole acima!
+                1. Abra **[ge.globo.com/cartola](https://ge.globo.com/cartola/)** logado e pressione **`F12`** → aba **Rede / Network**.
+                2. Pressione **`F5`** para renovar a sessão na Globo *(se a aba estava aberta há muito tempo, sem F5 o token antigo já vem quase expirado!)*.
+                3. **Opção rápida (dura até 60 min):** filtre por **`time`**, clique em **`info`** → **Request Headers** e copie **`Authorization: Bearer ey...`**.
+                4. **Opção com Auto-Refresh:** filtre por **`token`** (`openid-connect/token`), abra a aba **Resposta / Response** e cole o JSON inteiro acima!
                 """
                 )
 

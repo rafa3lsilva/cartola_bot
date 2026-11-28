@@ -26,8 +26,8 @@ from cartola_bot.lineup_service import (
 from cartola_bot.notifier import check_lineup_risks, minutes_until_close
 from cartola_bot.scoring import Scorer
 from cartola_bot.security import (
-    clean_bearer_token,
     esc,
+    get_jwt_remaining_seconds,
     require_app_auth,
     safe_url,
     validate_backup_payload,
@@ -160,6 +160,25 @@ def _clear_custom_edits():
         st.session_state.pop(k, None)
 
 
+def _resolve_live_token(active_token: str) -> str:
+    """Retorna o token ativo somente se não estiver expirado (ou fallback válido dos Secrets)."""
+    if active_token:
+        rem = get_jwt_remaining_seconds(active_token)
+        if rem is None or rem > 0:
+            return active_token
+    try:
+        if hasattr(st, "secrets"):
+            sec_tok = st.secrets.get("cartola_token", "")
+            if sec_tok:
+                auth_h, _, _ = AuthManager.parse_token_input(sec_tok)
+                rem_sec = get_jwt_remaining_seconds(auth_h)
+                if auth_h and (rem_sec is None or rem_sec > 0):
+                    return auth_h
+    except Exception:
+        pass
+    return ""
+
+
 def _format_market_pill(status_mercado: int, rodada: int | str) -> tuple[str, str]:
     if status_mercado == 1:
         return f"🟢 Mercado Aberto • R{rodada}", "#34d399"
@@ -194,7 +213,20 @@ def main():
         has_active_auth = False
     else:
         session_data = st.session_state.get("cartola_session")
-        if not session_data:
+        if session_data:
+            fresh_sess = AuthManager.ensure_fresh_session(session_data)
+            if fresh_sess:
+                session_data = fresh_sess
+                st.session_state["cartola_session"] = fresh_sess
+                st.session_state["cartola_token"] = fresh_sess.get("token", "")
+            else:
+                session_data = None
+                st.session_state["cartola_session"] = None
+                st.session_state["cartola_token"] = ""
+                st.session_state["guest_mode"] = True
+                is_guest = True
+                st.toast("⏱️ Token da Globo expirou — renove na barra lateral para escalar/sincronizar.", icon="⚠️")
+        else:
             session_data = AuthManager.load_active_session()
             if session_data:
                 st.session_state["cartola_session"] = session_data
@@ -290,12 +322,33 @@ def main():
 
         with st.sidebar:
             # 1. BLOCO 1: MEU CLUBE & MERCADO
-            status_color = "#38bdf8" if active_token else "#f59e0b"
+            jwt_rem_sec = get_jwt_remaining_seconds(active_token) if active_token else None
+            is_jwt_expired = jwt_rem_sec is not None and jwt_rem_sec <= 0
+            has_auto_refresh = bool(session_data and session_data.get("refresh_token"))
+
+            status_color = "#38bdf8" if (active_token and account_summary.get("connected_ok")) else ("#f87171" if is_jwt_expired else "#f59e0b")
             status_text = (
                 "🟢 CONECTADO À GLOBO"
                 if (active_token and account_summary.get("connected_ok"))
-                else ("🟠 TOKEN INVÁLIDO / EXPIRADO" if active_token else "🟡 MODO SIMULADOR / PÚBLICO")
+                else ("🔴 TOKEN EXPIRADO (RENOVE ABAIXO)" if is_jwt_expired else ("🟠 TOKEN INVÁLIDO / EXPIRADO" if active_token else "🟡 MODO SIMULADOR / PÚBLICO"))
             )
+            ttl_pill_html = ""
+            if active_token:
+                if jwt_rem_sec is None:
+                    ttl_lbl, ttl_col = "🔑 Sessão Globo Ativa", "#38bdf8"
+                elif jwt_rem_sec > 600:
+                    ttl_lbl, ttl_col = f"⏱️ Token válido por {jwt_rem_sec // 60} min", "#34d399"
+                elif jwt_rem_sec > 0:
+                    ttl_lbl, ttl_col = f"⚠️ Expira em {max(1, jwt_rem_sec // 60)} min", "#fbbf24"
+                else:
+                    ttl_lbl, ttl_col = f"🔴 Expirado há {max(1, abs(jwt_rem_sec) // 60)} min", "#f87171"
+                if has_auto_refresh:
+                    ttl_lbl += " • 🔄 Auto-Refresh"
+                ttl_pill_html = (
+                    f'<div class="market-status-pill" style="color:{ttl_col};border-color:{ttl_col}55;">'
+                    f'{esc(ttl_lbl)}</div><br/>'
+                )
+
             mkt_label, mkt_color = _format_market_pill(status_mercado, live_round or "?")
             safe_escudo = safe_url(escudo_real_url)
             shield_html = (
@@ -311,8 +364,9 @@ def main():
                     <div class="team-title">{esc(team_name_disp)}</div>
                     <div class="team-subtitle">Cartola FC • Temporada 2026</div>
                     <div class="market-status-pill" style="background:rgba(56,189,248,0.15);color:#38bdf8;border:1px solid rgba(56,189,248,0.3);">💰 PATRIMÔNIO: C$ {patrimonio_real:.2f}</div><br/>
-                    <div class="market-status-pill" style="color:{mkt_color};border-color:{mkt_color}55;">{esc(mkt_label)}</div>
-                    <div style="font-size:0.74rem; color:{status_color}; margin-top:6px; font-weight:700; text-align:center;">{esc(status_text)}</div>
+                    <div class="market-status-pill" style="color:{mkt_color};border-color:{mkt_color}55;">{esc(mkt_label)}</div><br/>
+                    {ttl_pill_html}
+                    <div style="font-size:0.74rem; color:{status_color}; margin-top:4px; font-weight:700; text-align:center;">{esc(status_text)}</div>
                 </div>
                 """
             )
@@ -343,19 +397,40 @@ def main():
                     st.rerun()
 
             with st.expander("🔑 Renovar Token da Globo", expanded=False):
-                st.caption("Atualize ou troque seu token sem precisar sair da conta:")
+                st.caption("Cole o `Bearer eyJ...` novo (dê F5 no site do Cartola antes!) ou o JSON da rota `token` para Auto-Refresh:")
                 token_in = st.text_area(
-                    "Novo Bearer Token:",
+                    "Novo Bearer Token ou JSON OIDC:",
                     height=85,
                     key="sidebar_token_renewal_input",
-                    placeholder="Bearer eyJ...",
+                    placeholder='Bearer eyJ... ou {"access_token":"...","refresh_token":"..."}',
                 )
                 if st.button("🔄 Validar e Salvar Novo Token", use_container_width=True, key="btn_apply_token"):
-                    auth_in, raw_in = clean_bearer_token(token_in)
+                    auth_in, glbid_in, ref_in = AuthManager.parse_token_input(token_in)
+                    rem_in = get_jwt_remaining_seconds(auth_in)
                     if not auth_in:
                         st.warning("⚠️ Cole o token antes de atualizar.")
+                    elif rem_in is not None and rem_in <= 0 and not ref_in:
+                        st.error(
+                            f"❌ Este token já expirou há {max(1, abs(rem_in) // 60)} min! "
+                            "Aperte **F5** na aba do Cartola antes de copiar o `Authorization`."
+                        )
                     else:
-                        valid_t, team_t = AuthManager.validate_token(auth_in)
+                        sess_cand = {
+                            "email": session_data.get("email", "usuario@cartola.pro")
+                            if session_data
+                            else "usuario@cartola.pro",
+                            "token": auth_in,
+                            "glbid": glbid_in,
+                            "refresh_token": ref_in,
+                            "authenticated_at": datetime.now().isoformat(),
+                        }
+                        fresh_in = AuthManager.ensure_fresh_session(sess_cand)
+                        if fresh_in:
+                            auth_in = fresh_in["token"]
+                            glbid_in = fresh_in.get("glbid", glbid_in)
+                            ref_in = fresh_in.get("refresh_token", ref_in)
+
+                        valid_t, team_t = AuthManager.validate_token(auth_in, glbid=glbid_in)
                         if valid_t:
                             new_team_name = team_t.get("nome", team_name_disp) if team_t else team_name_disp
                             new_patrimonio = float(team_t.get("patrimonio", patrimonio_real)) if team_t else patrimonio_real
@@ -364,7 +439,8 @@ def main():
                                 if session_data
                                 else "usuario@cartola.pro",
                                 "token": auth_in,
-                                "glbid": raw_in,
+                                "glbid": glbid_in,
+                                "refresh_token": ref_in,
                                 "authenticated_at": datetime.now().isoformat(),
                                 "team_name": new_team_name,
                                 "patrimonio": new_patrimonio,
@@ -375,14 +451,17 @@ def main():
                             st.session_state["cartola_session"] = sess_update
                             st.session_state["cartola_token"] = auth_in
                             st.session_state["logged_out"] = False
+                            st.session_state["guest_mode"] = False
                             st.cache_data.clear()
-                            msg = f"✅ Token renovado para {new_team_name}!"
+                            rem_final = get_jwt_remaining_seconds(auth_in)
+                            ttl_txt = f" ({rem_final // 60} min restantes)" if rem_final and rem_final > 0 else ""
+                            msg = f"✅ Token renovado para {new_team_name}{ttl_txt}!"
                             if not saved_cloud and cloud_err == "readonly":
                                 msg += " (Salvo localmente; GSheets em leitura)."
                             st.session_state["last_action_notice"] = ("success", msg)
                             st.rerun()
                         else:
-                            st.error("❌ Token inválido ou expirado.")
+                            st.error("❌ Token inválido ou expirado. Dê F5 no site do Cartola e tente novamente.")
 
             # 2. BLOCO 2: MODO & RODADA
             st.html('<div class="sidebar-section">📌 MODO & RODADA</div>')
@@ -533,7 +612,7 @@ def main():
         # Sincronização explícita disparada pela sidebar
         if st.session_state.get("trigger_sync_globo"):
             st.session_state["trigger_sync_globo"] = False
-            token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
+            token_to_use = _resolve_live_token(active_token)
             with st.spinner("📥 Sincronizando escalação diretamente da Globo..."):
                 sync_ok, sync_msg = sync_team_from_globo(
                     api,
@@ -973,9 +1052,9 @@ def main():
                     for err in val_errors:
                         st.error(f"❌ {err}")
                 else:
-                    token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
+                    token_to_use = _resolve_live_token(active_token)
                     if not token_to_use:
-                        st.warning("⚠️ Conecte sua conta Globo na barra lateral para enviar a escalação.")
+                        st.warning("⚠️ Token da Globo ausente ou expirado. Renove em **'🔑 Renovar Token da Globo'** na barra lateral.")
                     else:
                         with st.spinner("Enviando escalação diretamente para a Globo..."):
                             success, resp_globo = api.save_time_to_globo(
@@ -1003,7 +1082,7 @@ def main():
                 key="btn_main_sync_banner",
                 help="Importa a escalação salva no app oficial do Cartola FC",
             ):
-                token_to_use = active_token or (st.secrets.get("cartola_token", "") if hasattr(st, "secrets") else "")
+                token_to_use = _resolve_live_token(active_token)
                 with st.spinner("📥 Sincronizando time direto da sua conta Globo..."):
                     sync_ok, sync_msg = sync_team_from_globo(
                         api,
