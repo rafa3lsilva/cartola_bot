@@ -627,13 +627,38 @@ def handle_globo_escalacao_result(
             super_sub_pos=super_sub_pos,
             formation=formation,
         )
-        for key in ("custom_starters_df", "custom_reserves", "custom_super_sub_pos", "select_captain_change"):
+        for key in (
+            "custom_starters_df",
+            "custom_reserves",
+            "custom_super_sub_pos",
+            "select_captain_change",
+            "quick_captain_id_select",
+            "quick_super_sub_pos_select",
+            "quick_super_sub_select_v2",
+        ):
             st.session_state.pop(key, None)
+
+        st.cache_data.clear()
+        try:
+            r_int = int(rodada_num)
+            if 1 <= r_int <= 38:
+                st.session_state["selected_official_round"] = r_int
+                st.session_state["app_mode_radio"] = "oficial"
+        except (TypeError, ValueError):
+            pass
+
+        verified_glb = isinstance(resp_globo, dict) and bool(resp_globo.get("_verified_on_globo"))
+        msg_globo = str(resp_globo.get("mensagem", "")).strip() if isinstance(resp_globo, dict) else ""
+        confirm_tag = "confirmado na Globo" if verified_glb else "enviado à Globo"
+        extra_api_msg = f" ({msg_globo})" if msg_globo else ""
+        cloud_suffix = (
+            "e salvo no App & Google Sheets!"
+            if saved_meta.get("_saved_cloud")
+            else "e salvo localmente no App (Google Sheets em modo leitura)."
+        )
         st.session_state["last_action_notice"] = (
             "success",
-            "🎉 Time escalado na Globo e salvo como Oficial!"
-            if saved_meta.get("_saved_cloud")
-            else "🎉 Time escalado na Globo! Snapshot salvo localmente (Google Sheets em modo leitura).",
+            f"🎉 Time {confirm_tag}{extra_api_msg} {cloud_suffix}",
         )
         st.rerun()
     else:

@@ -106,7 +106,7 @@ def test_clean_bearer_token_and_api_headers_strip_bearer_prefix():
     mock_post_resp = MagicMock(status_code=200)
     mock_post_resp.json.return_value = {"mensagem": "OK"}
     with patch("cartola_bot.api.requests.post", return_value=mock_post_resp) as mock_post:
-        api.save_time_to_globo("Bearer eyJabc123", "4-3-3", 10, [10, 11])
+        api.save_time_to_globo("Bearer eyJabc123", "4-3-3", 10, [10, 11], verify_after_save=False)
         _, kwargs = mock_post.call_args
         assert kwargs["headers"]["Authorization"] == "Bearer eyJabc123"
         assert kwargs["headers"]["X-GLB-Token"] == "eyJabc123"
@@ -179,3 +179,95 @@ def test_ensure_fresh_session_discards_expired_and_auto_refreshes():
     assert renewed["glbid"] == "NEW_GLB"
     assert renewed["refresh_token"] == "ROTATED_REF"
     assert renewed["patrimonio"] == 150.0
+
+
+def test_oidc_jwt_headers_payload_schema_and_post_save_verification():
+    cfg = load_config("cartola_bot/config.yaml")
+    api = CartolaAPI(cfg)
+    jwt_tok = _make_fake_jwt({"exp": int(time.time()) + 3600, "glbid": "SHORT_GLBID_XYZ"})
+
+    starters = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    reserves = {
+        "Goleiro": {"ID": 101},
+        "Lateral": {"ID": 102},
+        "Atacante": {"ID": 105},
+    }
+
+    mock_post_resp = MagicMock(status_code=200)
+    mock_post_resp.json.return_value = {"mensagem": "Time salvo!"}
+
+    mock_get_match = MagicMock(status_code=200)
+    mock_get_match.json.return_value = {
+        "atletas": [{"atleta_id": aid} for aid in starters],
+        "capitao_id": 19,
+        "time": {"rodada_time_id": 38},
+    }
+
+    with (
+        patch("cartola_bot.api.requests.post", return_value=mock_post_resp) as mock_post,
+        patch("cartola_bot.api.requests.get", return_value=mock_get_match) as mock_get,
+    ):
+        ok, res = api.save_time_to_globo(
+            f"Bearer {jwt_tok}",
+            "3-4-3",
+            19,
+            starters,
+            reserves_dict=reserves,
+            super_sub_id=105,
+        )
+
+    assert ok is True
+    assert res["_verified_on_globo"] is True
+    assert res["_rodada_time_id"] == 38
+
+    _, post_kwargs = mock_post.call_args
+    assert post_kwargs["headers"]["Authorization"] == f"Bearer {jwt_tok}"
+    assert post_kwargs["headers"]["X-GLB-Auth"] == "oidc"
+    assert post_kwargs["headers"]["X-GLB-APP"] == "cartola_web"
+    assert "X-GLB-Token" not in post_kwargs["headers"]
+    assert post_kwargs["cookies"] is None
+
+    sent_payload = post_kwargs["json"]
+    assert sent_payload["esquema"] == 1
+    assert sent_payload["atletas"] == starters
+    assert sent_payload["capitao"] == 19
+    assert sent_payload["reservas"] == {"1": 101, "5": 105}
+    assert sent_payload["reserva_luxo_id"] == 105
+    assert "reserva_luxo" not in sent_payload
+
+    _, get_kwargs = mock_get.call_args
+    assert get_kwargs["headers"]["X-GLB-Auth"] == "oidc"
+    assert "X-GLB-Token" not in get_kwargs["headers"]
+    assert get_kwargs["cookies"] is None
+
+    # Se /auth/time devolver titulares antigos, save_time_to_globo deve reprovar (sem falso positivo!)
+    mock_get_stale = MagicMock(status_code=200)
+    mock_get_stale.json.return_value = {
+        "atletas": [{"atleta_id": 999}],
+        "capitao_id": 999,
+        "time": {"rodada_time_id": 37},
+    }
+    with (
+        patch("cartola_bot.api.requests.post", return_value=mock_post_resp),
+        patch("cartola_bot.api.requests.get", return_value=mock_get_stale),
+    ):
+        ok_stale, err_stale = api.save_time_to_globo(
+            f"Bearer {jwt_tok}",
+            "4-3-3",
+            19,
+            starters,
+            reserves_dict=reserves,
+            super_sub_id=105,
+        )
+
+    assert ok_stale is False
+    assert "NÃO foi atualizado na conta Globo" in err_stale
+
+    # Se a API retornar HTTP 422 com mensagem de negócio, deve retornar False com a razão
+    mock_post_err = MagicMock(status_code=422, text='{"mensagem": "Saldo insuficiente no cofre"}')
+    mock_post_err.json.return_value = {"mensagem": "Saldo insuficiente no cofre"}
+    with patch("cartola_bot.api.requests.post", return_value=mock_post_err):
+        ok_err, msg_err = api.save_time_to_globo(f"Bearer {jwt_tok}", "4-3-3", 19, starters)
+
+    assert ok_err is False
+    assert "Saldo insuficiente no cofre" in msg_err

@@ -110,7 +110,10 @@ def test_apptest_auth_gate_and_simulator_renders_live_round_35_without_errors(mo
     monkeypatch.setattr("cartola_bot.api.CartolaAPI.get_pontuados", lambda self, rodada=None: {"atletas": {}, "rodada": 35})
     monkeypatch.setattr(
         "cartola_bot.api.CartolaAPI.get_public_team",
-        lambda self, time_id=142227, rodada=None: {"patrimonio": 145.5, "time": {"nome": "M1TOS EC"}},
+        lambda self, time_id=142227, rodada=None: {
+            "patrimonio": 145.5,
+            "time": {"nome": "M1TOS EC", "rodada_time_id": 34},
+        },
     )
 
     at = AppTest.from_file(APP_PATH, default_timeout=20)
@@ -136,6 +139,14 @@ def test_apptest_auth_gate_and_simulator_renders_live_round_35_without_errors(mo
     assert any("Somente Leitura" in w.value for w in at.sidebar.warning)
     assert len(at.tabs) == 5
     assert "Simulador (R35)" in [r for r in at.sidebar.radio[0].format_func("simulador").split("\n")][0]
+    assert any(
+        b.key == "btn_main_autoscale_banner" and "Salvar & Escalar no Cartola" in b.label
+        for b in at.button
+    )
+    assert any(
+        "NÃO ESCALADO NO CARTOLA (R35)" in str(getattr(h, "body", ""))
+        for h in at.get("html")
+    )
 
     # Valida que 'Meu Time' e 'Ao Vivo' abrem com Campinho 2D ('pitch') como visualização primária
     view_radio = [r for r in at.radio if r.key == "team_view_mode_v2"][0]

@@ -88,6 +88,55 @@ def extract_glbid_from_token(token: str | None) -> str:
     return raw
 
 
+def is_oidc_jwt(token: str | None) -> bool:
+    """Indica se o token é um JWT OIDC completo da Globo (3 segmentos com payload JSON válido)."""
+    _, raw = clean_bearer_token(token)
+    if not raw or len(raw.split(".")) != 3:
+        return False
+    return bool(decode_jwt_claims(raw))
+
+
+def build_globo_auth_headers(
+    token: str | None,
+    base_headers: dict | None = None,
+    glbid: str | None = None,
+    json_body: bool = False,
+) -> tuple[dict, dict | None]:
+    """
+    Constrói headers e cookies adequados para rotas autenticadas do Cartola FC (/auth/*):
+    - JWT OIDC (3 partes): usa padrão atual da Globo (`X-GLB-Auth: oidc`, `X-GLB-APP`, `Origin/Referer`) sem `X-GLB-Token`/`GLBID`.
+    - Token opaco/legado: mantém fallback com `X-GLB-Token` e cookie `GLBID`.
+    """
+    auth_header, raw_token = clean_bearer_token(token)
+    if not raw_token:
+        return {}, None
+
+    headers = dict(base_headers) if base_headers else {}
+    if is_oidc_jwt(raw_token):
+        headers.pop("X-GLB-Token", None)
+        headers.update(
+            {
+                "Accept": "application/json, text/plain, */*",
+                "Origin": "https://cartola.globo.com",
+                "Referer": "https://cartola.globo.com/",
+                "X-GLB-Auth": "oidc",
+                "X-GLB-APP": "cartola_web",
+                "X-GLB-Tag": "1502374855",
+                "Authorization": auth_header,
+            }
+        )
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers, None
+
+    _, raw_glbid = clean_bearer_token(glbid or extract_glbid_from_token(raw_token) or raw_token)
+    headers["Authorization"] = auth_header
+    headers["X-GLB-Token"] = raw_glbid
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    return headers, {"GLBID": raw_glbid}
+
+
 def is_streamlit_runtime_active() -> bool:
     """Indica se o código está sendo executado dentro de uma sessão Streamlit ativa."""
     try:

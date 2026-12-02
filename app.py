@@ -21,6 +21,7 @@ from cartola_bot.gsheets_manager import (
 from cartola_bot.lineup_service import (
     fetch_team_for_round,
     infer_formation,
+    parse_globo_team_payload,
     validate_lineup_rules,
 )
 from cartola_bot.notifier import check_lineup_risks, minutes_until_close
@@ -92,6 +93,36 @@ def load_app_data(force_refresh: bool = False):
     return _load_app_data_cached()
 
 
+def _populate_summary_from_payload(summary: dict, glb_data: dict) -> None:
+    """Extrai metadados e escalação básica de um payload autenticado ou público da Globo."""
+    glb_pat = (
+        glb_data.get("patrimonio")
+        or glb_data.get("time", {}).get("patrimonio")
+        or glb_data.get("patrimonio_num")
+    )
+    if glb_pat is not None:
+        summary["patrimonio"] = float(glb_pat)
+
+    time_obj = glb_data.get("time", {}) if isinstance(glb_data.get("time"), dict) else {}
+    glb_nome = time_obj.get("nome") or glb_data.get("nome")
+    if glb_nome:
+        summary["team_name"] = str(glb_nome)
+    summary["escudo_url"] = time_obj.get("url_escudo_svg") or time_obj.get("url_escudo_png") or ""
+    summary["foto_perfil"] = time_obj.get("foto_perfil") or ""
+
+    raw_round_id = time_obj.get("rodada_time_id") or glb_data.get("rodada") or glb_data.get("rodada_atual")
+    if raw_round_id is not None:
+        try:
+            summary["rodada_time_id"] = int(raw_round_id)
+        except (TypeError, ValueError):
+            pass
+
+    parsed = parse_globo_team_payload(glb_data)
+    summary["globo_starters_ids"] = parsed.get("starters_ids", [])
+    summary["globo_captain_id"] = parsed.get("cap_id")
+    summary["globo_super_sub_id"] = parsed.get("super_sub_id")
+
+
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_account_summary_cached(token: str, public_team_id: int | None):
     """Busca resumo da conta Globo (autenticada ou pública) com cache de 2 min."""
@@ -105,6 +136,10 @@ def fetch_account_summary_cached(token: str, public_team_id: int | None):
         "foto_perfil": "",
         "user_glb_team": None,
         "connected_ok": False,
+        "rodada_time_id": None,
+        "globo_starters_ids": [],
+        "globo_captain_id": None,
+        "globo_super_sub_id": None,
     }
 
     if token:
@@ -113,19 +148,7 @@ def fetch_account_summary_cached(token: str, public_team_id: int | None):
             if user_glb_team:
                 summary["user_glb_team"] = user_glb_team
                 summary["connected_ok"] = True
-                glb_pat = (
-                    user_glb_team.get("patrimonio")
-                    or user_glb_team.get("time", {}).get("patrimonio")
-                    or user_glb_team.get("patrimonio_num")
-                )
-                if glb_pat is not None:
-                    summary["patrimonio"] = float(glb_pat)
-                time_obj = user_glb_team.get("time", {}) if isinstance(user_glb_team.get("time"), dict) else {}
-                glb_nome = time_obj.get("nome") or user_glb_team.get("nome")
-                if glb_nome:
-                    summary["team_name"] = str(glb_nome)
-                summary["escudo_url"] = time_obj.get("url_escudo_svg") or time_obj.get("url_escudo_png") or ""
-                summary["foto_perfil"] = time_obj.get("foto_perfil") or ""
+                _populate_summary_from_payload(summary, user_glb_team)
                 return summary
         except Exception as exc:
             logger.warning("Erro ao consultar conta Globo autenticada: %s", exc)
@@ -134,13 +157,7 @@ def fetch_account_summary_cached(token: str, public_team_id: int | None):
         try:
             pub_team = api.get_public_team(int(public_team_id))
             if pub_team:
-                if pub_team.get("patrimonio") is not None:
-                    summary["patrimonio"] = float(pub_team["patrimonio"])
-                time_obj = pub_team.get("time", {}) if isinstance(pub_team.get("time"), dict) else {}
-                if time_obj.get("nome"):
-                    summary["team_name"] = str(time_obj["nome"])
-                summary["escudo_url"] = time_obj.get("url_escudo_svg") or time_obj.get("url_escudo_png") or ""
-                summary["foto_perfil"] = time_obj.get("foto_perfil") or ""
+                _populate_summary_from_payload(summary, pub_team)
         except Exception as exc:
             logger.warning("Erro ao consultar time público %s: %s", public_team_id, exc)
 
@@ -161,11 +178,26 @@ def _clear_custom_edits():
 
 
 def _resolve_live_token(active_token: str) -> str:
-    """Retorna o token ativo somente se não estiver expirado (ou fallback válido dos Secrets)."""
+    """Retorna o token ativo válido, renovando via refresh_token OIDC ou recorrendo aos fallbacks salvos."""
+    sess = st.session_state.get("cartola_session")
+    if isinstance(sess, dict) and sess.get("token"):
+        fresh = AuthManager.ensure_fresh_session(sess)
+        if fresh and fresh.get("token"):
+            st.session_state["cartola_session"] = fresh
+            st.session_state["cartola_token"] = fresh["token"]
+            return fresh["token"]
+
     if active_token:
         rem = get_jwt_remaining_seconds(active_token)
         if rem is None or rem > 0:
             return active_token
+
+    loaded = AuthManager.load_active_session()
+    if loaded and loaded.get("token"):
+        st.session_state["cartola_session"] = loaded
+        st.session_state["cartola_token"] = loaded["token"]
+        return loaded["token"]
+
     try:
         if hasattr(st, "secrets"):
             sec_tok = st.secrets.get("cartola_token", "")
@@ -293,15 +325,12 @@ def main():
         consultable_rounds = sorted(consultable_set, reverse=True) or [live_round or 1]
 
         # Determinar se existe time oficial salvo/confirmado para a rodada viva
-        user_glb_team = account_summary.get("user_glb_team")
-        glb_team_round = None
-        if isinstance(user_glb_team, dict):
-            glb_team_round = user_glb_team.get("rodada") or user_glb_team.get("time", {}).get("rodada_atual")
+        glb_rodada_time_id = account_summary.get("rodada_time_id")
         has_live_team = bool(
             live_round
             and (
                 (live_round in saved_rounds)
-                or (glb_team_round is not None and str(glb_team_round) == str(live_round))
+                or (glb_rodada_time_id is not None and str(glb_rodada_time_id) == str(live_round))
             )
         )
 
@@ -963,7 +992,7 @@ def main():
             st.info(
                 f"🛡️ **Reserva de Luxo ajustado automaticamente:** O time salvo tinha **Goleiro** no Reserva de Luxo "
                 f"(alto risco de perda de SG) e foi redefinido para **{super_sub_pos_chosen} ({super_sub_name})**. "
-                "Clique em **🚀 Escalar na Globo** ou **💾 Salvar Oficial** para gravar a mudança."
+                "Clique em **🚀 Salvar & Escalar no Cartola** (ou **💾 Salvar Só no App (Rascunho)**) para gravar a mudança."
             )
 
         # Monitor Automático de Alterações de Última Hora
@@ -1001,6 +1030,40 @@ def main():
             strat_lbl = config.get("strategies", {}).get(strategy_mode, {}).get("label", strategy_mode)
             pill_html = f'<span class="mode-pill mode-pill-sim">🤖 Simulador • {esc(strat_lbl)}</span>'
 
+        sync_pill_html = ""
+        try:
+            banner_round_int = int(active_round_banner) if active_round_banner != "?" else None
+        except (TypeError, ValueError):
+            banner_round_int = None
+
+        if live_round and (app_mode == "simulador" or (banner_round_int is not None and banner_round_int == int(live_round))):
+            if glb_rodada_time_id is not None and int(glb_rodada_time_id) < int(live_round):
+                sync_pill_html = (
+                    f' <span class="mode-pill" style="background:rgba(239,68,68,0.18);color:#fca5a5;border:1px solid rgba(239,68,68,0.45);">'
+                    f'⚠️ NÃO ESCALADO NO CARTOLA (R{esc(live_round)}) • Conta Globo ainda na R{esc(glb_rodada_time_id)}</span>'
+                )
+            elif glb_rodada_time_id is not None and int(glb_rodada_time_id) == int(live_round):
+                cur_ids = {int(x) for x in selected_df["ID"].tolist()}
+                glb_ids = {int(x) for x in (account_summary.get("globo_starters_ids") or [])}
+                glb_cap = account_summary.get("globo_captain_id")
+                glb_sub = account_summary.get("globo_super_sub_id")
+                same_lineup = (
+                    bool(glb_ids)
+                    and glb_ids == cur_ids
+                    and (glb_cap is None or int(glb_cap) == int(captain_id))
+                    and (not super_sub_id or (glb_sub is not None and int(glb_sub) == int(super_sub_id)))
+                )
+                if same_lineup:
+                    sync_pill_html = (
+                        f' <span class="mode-pill" style="background:rgba(16,185,129,0.18);color:#6ee7b7;border:1px solid rgba(16,185,129,0.45);">'
+                        f'✅ CONFIRMADO NO CARTOLA FC • R{esc(live_round)}</span>'
+                    )
+                else:
+                    sync_pill_html = (
+                        ' <span class="mode-pill" style="background:rgba(245,158,11,0.18);color:#fcd34d;border:1px solid rgba(245,158,11,0.45);">'
+                        '🟠 DIFERENTE DO CARTOLA FC • Clique em "🚀 Salvar &amp; Escalar no Cartola"</span>'
+                    )
+
         super_sub_badge_txt = (
             f" | ⭐ Reserva de Luxo: <b>{esc(super_sub_name)} ({esc(super_sub_pos_chosen)})</b>"
             if super_sub_name
@@ -1009,7 +1072,7 @@ def main():
         st.html(
             f"""
             <div class="command-bar">
-                <div style="margin-bottom:4px;">{pill_html}</div>
+                <div style="margin-bottom:4px;">{pill_html}{sync_pill_html}</div>
                 <div style="font-size:0.88rem;color:#e2e8f0;">
                     🛡️ <b>{esc(team_name_disp)} • Rodada {esc(active_round_banner)}</b> |
                     Projeção: <b>{total_xp:.2f} pts</b> |
@@ -1022,7 +1085,36 @@ def main():
 
         act_b1, act_b2, act_b3 = st.columns(3)
         with act_b1:
-            if st.button("💾 Salvar Oficial", use_container_width=True, key="btn_main_save_banner"):
+            clicked_escalar = st.button(
+                "🚀 Salvar & Escalar no Cartola",
+                type="primary",
+                use_container_width=True,
+                key="btn_main_autoscale_banner",
+                disabled=(status_mercado != 1),
+                help=(
+                    "O mercado está fechado no momento."
+                    if status_mercado != 1
+                    else "Envia titulares, capitão, reservas e reserva de luxo para sua conta oficial do Cartola FC e confirma a gravação."
+                ),
+            )
+        with act_b2:
+            clicked_save_local = st.button(
+                "💾 Salvar Só no App (Rascunho)",
+                use_container_width=True,
+                key="btn_main_save_banner",
+                help="Salva apenas no histórico deste painel/Google Sheets, SEM enviar para o Cartola FC.",
+            )
+        with act_b3:
+            clicked_pull = st.button(
+                "📥 Puxar da Globo",
+                use_container_width=True,
+                key="btn_main_sync_banner",
+                help="Importa a escalação salva no app oficial do Cartola FC",
+            )
+
+        action_feedback = st.container()
+        with action_feedback:
+            if clicked_save_local:
                 saved_meta = save_official_team(
                     rodada=active_round_banner,
                     starters_df=selected_df,
@@ -1032,13 +1124,16 @@ def main():
                     formation=chosen_formation,
                 )
                 _clear_custom_edits()
-                msg = f"✅ Time da Rodada {active_round_banner} ({chosen_formation}) salvo!"
+                msg = (
+                    f"💾 Rascunho da R{active_round_banner} ({chosen_formation}) salvo apenas no App/Sheets — "
+                    "NÃO enviado ao Cartola FC! Use '🚀 Salvar & Escalar no Cartola' para confirmar no jogo."
+                )
                 if not saved_meta.get("_saved_cloud") and saved_meta.get("_cloud_error") == "readonly":
                     msg += " (Localmente; GSheets em leitura)"
-                st.session_state["last_action_notice"] = ("success", msg)
+                st.session_state["last_action_notice"] = ("warning", msg)
                 st.rerun()
-        with act_b2:
-            if st.button("🚀 Escalar na Globo", type="primary", use_container_width=True, key="btn_main_autoscale_banner"):
+
+            if clicked_escalar:
                 valid_lineup, val_errors = validate_lineup_rules(
                     selected_df,
                     reservas,
@@ -1054,9 +1149,12 @@ def main():
                 else:
                     token_to_use = _resolve_live_token(active_token)
                     if not token_to_use:
-                        st.warning("⚠️ Token da Globo ausente ou expirado. Renove em **'🔑 Renovar Token da Globo'** na barra lateral.")
+                        st.warning(
+                            "⚠️ **Token da Globo ausente ou expirado.** Sua escalação ainda NÃO foi enviada ao Cartola FC! "
+                            "Renove em **'🔑 Renovar Token da Globo'** na barra lateral e tente novamente."
+                        )
                     else:
-                        with st.spinner("Enviando escalação diretamente para a Globo..."):
+                        with st.spinner("Enviando escalação diretamente para o Cartola FC e conferindo na Globo..."):
                             success, resp_globo = api.save_time_to_globo(
                                 token=token_to_use,
                                 esquema_name=chosen_formation,
@@ -1075,13 +1173,8 @@ def main():
                                 super_sub_pos=super_sub_pos_chosen,
                                 formation=chosen_formation,
                             )
-        with act_b3:
-            if st.button(
-                "📥 Puxar da Globo",
-                use_container_width=True,
-                key="btn_main_sync_banner",
-                help="Importa a escalação salva no app oficial do Cartola FC",
-            ):
+
+            if clicked_pull:
                 token_to_use = _resolve_live_token(active_token)
                 with st.spinner("📥 Sincronizando time direto da sua conta Globo..."):
                     sync_ok, sync_msg = sync_team_from_globo(

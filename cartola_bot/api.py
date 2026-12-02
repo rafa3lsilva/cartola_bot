@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 import requests
 
-from cartola_bot.security import clean_bearer_token, extract_glbid_from_token
+from cartola_bot.security import build_globo_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -147,19 +147,16 @@ class CartolaAPI:
 
     def get_user_team(self, token):
         """Busca os dados do time do usuário logado na Globo (saldo, patrimônio, escalação)."""
-        auth_header, raw_token = clean_bearer_token(token)
-        if not raw_token:
+        headers, cookies = build_globo_auth_headers(token, base_headers=self.headers)
+        if not headers:
             return None
-        glbid_val = extract_glbid_from_token(raw_token)
 
         url = "https://api.cartola.globo.com/auth/time"
-        headers = dict(self.headers)
-        headers["X-GLB-Token"] = glbid_val
-        headers["Authorization"] = auth_header
         try:
-            response = requests.get(url, headers=headers, cookies={"GLBID": glbid_val}, timeout=6)
+            response = requests.get(url, headers=headers, cookies=cookies, timeout=8)
             if response.status_code == 200:
                 return response.json()
+            logger.warning("GET /auth/time retornou HTTP %s", response.status_code)
             return None
         except Exception as exc:
             logger.warning("Falha ao buscar time autenticado na Globo: %s", exc)
@@ -187,13 +184,23 @@ class CartolaAPI:
             logger.warning("Falha ao buscar time público %s: %s", safe_team_id, exc)
             return None
 
-    def save_time_to_globo(self, token, esquema_name, captain_id, starters_ids, reserves_dict=None, super_sub_id=None):
+    def save_time_to_globo(
+        self,
+        token,
+        esquema_name,
+        captain_id,
+        starters_ids,
+        reserves_dict=None,
+        super_sub_id=None,
+        verify_after_save=True,
+    ):
         """
-        Envia a escalação completa diretamente para a conta oficial do Cartola FC.
+        Envia a escalação completa diretamente para a conta oficial do Cartola FC
+        usando o schema oficial (`/auth/time/salvar`) e confere persistência via `/auth/time`.
         Esquemas: 3-4-3: 1, 3-5-2: 2, 4-3-3: 3, 4-4-2: 4, 4-5-1: 5, 5-3-2: 6, 5-4-1: 7
         """
-        auth_header, raw_token = clean_bearer_token(token)
-        if not raw_token:
+        headers, cookies = build_globo_auth_headers(token, base_headers=self.headers, json_body=True)
+        if not headers:
             return False, "Token inválido ou ausente."
 
         esquema_map = {
@@ -206,6 +213,7 @@ class CartolaAPI:
             "5-4-1": 7,
         }
         esquema_id = esquema_map.get(esquema_name, 3)
+        esquemas_sem_lateral = {1, 2}
 
         pos_id_map = {
             "Goleiro": 1,
@@ -231,42 +239,103 @@ class CartolaAPI:
                     pass
             return int(val)
 
+        starters_clean = []
+        for item in starters_ids:
+            if item is not None:
+                ext = _extract_id(item)
+                if ext is not None:
+                    starters_clean.append(ext)
+        starters_set = set(starters_clean)
+        cap_int = _extract_id(captain_id)
+
         reservas_payload = {}
         if reserves_dict:
             for pos_name, r in reserves_dict.items():
-                pos_code = str(pos_id_map.get(pos_name, 1))
+                if pos_name in pos_id_map:
+                    pos_code_int = pos_id_map[pos_name]
+                elif str(pos_name).isdigit() and int(pos_name) in (1, 2, 3, 4, 5):
+                    pos_code_int = int(pos_name)
+                else:
+                    continue
+
+                if esquema_id in esquemas_sem_lateral and pos_code_int == 2:
+                    continue
                 try:
                     r_id = _extract_id(r)
-                    if r_id is not None:
-                        reservas_payload[pos_code] = r_id
+                    if r_id is not None and r_id not in starters_set:
+                        reservas_payload[str(pos_code_int)] = r_id
                 except Exception as e:
                     logger.warning("Erro ao extrair ID da reserva %s: %s", pos_name, e)
 
+        sub_id_int = _extract_id(super_sub_id) if super_sub_id is not None else None
+        if sub_id_int not in set(reservas_payload.values()):
+            sub_id_int = None
+
         payload = {
             "esquema": esquema_id,
-            "capitao": _extract_id(captain_id),
-            "atletas": [_extract_id(i) for i in starters_ids if i is not None],
+            "atletas": starters_clean,
+            "capitao": cap_int,
             "reservas": reservas_payload,
+            "reserva_luxo_id": sub_id_int,
         }
 
-        if super_sub_id is not None:
-            sub_id_int = _extract_id(super_sub_id)
-            if sub_id_int:
-                payload["reserva_luxo"] = sub_id_int
-                payload["reserva_luxo_id"] = sub_id_int
-
-        glbid_val = extract_glbid_from_token(raw_token)
         url = "https://api.cartola.globo.com/auth/time/salvar"
-        headers = dict(self.headers)
-        headers["Content-Type"] = "application/json"
-        headers["X-GLB-Token"] = glbid_val
-        headers["Authorization"] = auth_header
-
         try:
-            response = requests.post(url, json=payload, headers=headers, cookies={"GLBID": glbid_val}, timeout=10)
-            if response.status_code in [200, 201]:
-                return True, response.json()
-            return False, response.text
+            response = requests.post(url, json=payload, headers=headers, cookies=cookies, timeout=12)
+            try:
+                resp_data = response.json()
+            except Exception:
+                resp_data = None
+
+            if response.status_code not in (200, 201):
+                if isinstance(resp_data, dict):
+                    err_msg = resp_data.get("mensagem") or resp_data.get("message") or response.text
+                else:
+                    err_msg = response.text
+                return False, f"HTTP {response.status_code}: {err_msg}"
+
+            if isinstance(resp_data, dict) and (resp_data.get("erros") or resp_data.get("errors")):
+                return False, str(resp_data.get("mensagem") or resp_data)
+
+            out_data = dict(resp_data) if isinstance(resp_data, dict) else {"mensagem": response.text or "OK"}
+
+            if verify_after_save:
+                verified_team = self.get_user_team(token)
+                if isinstance(verified_team, dict) and "atletas" in verified_team:
+                    remote_ids = set()
+                    for a in verified_team.get("atletas") or []:
+                        a_id = a.get("atleta_id", a.get("id")) if isinstance(a, dict) else a
+                        if a_id is not None:
+                            try:
+                                remote_ids.add(int(a_id))
+                            except (TypeError, ValueError):
+                                pass
+
+                    remote_cap_raw = verified_team.get("capitao_id") or verified_team.get("capitao")
+                    try:
+                        remote_cap = int(remote_cap_raw) if remote_cap_raw is not None else None
+                    except (TypeError, ValueError):
+                        remote_cap = None
+
+                    cap_mismatch = remote_cap is not None and cap_int is not None and remote_cap != int(cap_int)
+                    if remote_ids != starters_set or cap_mismatch:
+                        resp_msg = (
+                            resp_data.get("mensagem", resp_data)
+                            if isinstance(resp_data, dict)
+                            else response.text
+                        )
+                        return (
+                            False,
+                            f"O Cartola respondeu HTTP {response.status_code} ({resp_msg}), "
+                            "mas a conferência em /auth/time indicou que o time NÃO foi atualizado na conta Globo.",
+                        )
+
+                    out_data["_verified_on_globo"] = True
+                    out_data["_rodada_time_id"] = verified_team.get("time", {}).get(
+                        "rodada_time_id"
+                    ) or verified_team.get("rodada_atual")
+
+            return True, out_data
         except Exception as e:
             return False, str(e)
 

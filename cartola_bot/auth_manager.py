@@ -6,6 +6,7 @@ from datetime import datetime
 import requests
 
 from cartola_bot.security import (
+    build_globo_auth_headers,
     clean_bearer_token,
     extract_glbid_from_token,
     get_jwt_remaining_seconds,
@@ -211,14 +212,12 @@ class AuthManager:
         if rem is not None and rem <= 0:
             return False, None
 
-        _, raw_glbid = clean_bearer_token(glbid or extract_glbid_from_token(auth_header) or raw_token)
-
         url = "https://api.cartola.globo.com/auth/time/info"
-        headers = dict(AuthManager.HEADERS)
-        headers["Authorization"] = auth_header
-        headers["X-GLB-Token"] = raw_glbid
-
-        cookies = {"GLBID": raw_glbid}
+        headers, cookies = build_globo_auth_headers(
+            auth_header,
+            base_headers=AuthManager.HEADERS,
+            glbid=glbid,
+        )
 
         try:
             resp = requests.get(url, headers=headers, cookies=cookies, timeout=8)
